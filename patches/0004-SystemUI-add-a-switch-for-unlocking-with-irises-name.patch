@@ -1,0 +1,403 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+Date: Tue, 22 Dec 2026 21:35:07 +0000
+Subject: [PATCH 4/4] SystemUI: add a switch for unlocking with irises, name
+ them on the bouncer
+
+The lock screen used the iris scanner whenever irises were enrolled. Add
+a secure setting for it, iris_keyguard_enabled, on by default, which
+Settings and SystemUI share through SettingsLib.
+
+The bouncer only spoke of fingerprints. Say "iris" there too when the
+user can unlock with one, also after a wrong PIN, pattern or password.
+
+Assisted-by: Claude Opus 5.6
+Change-Id: I6e9d376345833f95886d789ff10b2a2710c23935
+Signed-off-by: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+---
+ .../android/settingslib/iris/IrisUnlock.java  | 41 +++++++++++
+ .../SystemUI/res-keyguard/values/strings.xml  | 24 +++++++
+ .../keyguard/KeyguardUpdateMonitor.java       | 27 +++++--
+ .../interactor/BouncerMessageInteractor.kt    | 24 ++++++-
+ .../shared/model/BouncerMessageStrings.kt     | 71 ++++++++++++++-----
+ 5 files changed, 164 insertions(+), 23 deletions(-)
+ create mode 100644 packages/SettingsLib/src/com/android/settingslib/iris/IrisUnlock.java
+
+diff --git a/packages/SettingsLib/src/com/android/settingslib/iris/IrisUnlock.java b/packages/SettingsLib/src/com/android/settingslib/iris/IrisUnlock.java
+new file mode 100644
+index 000000000000..27ac35789c12
+--- /dev/null
++++ b/packages/SettingsLib/src/com/android/settingslib/iris/IrisUnlock.java
+@@ -0,0 +1,41 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package com.android.settingslib.iris;
++
++import android.content.Context;
++import android.provider.Settings;
++
++/** Whether a user wants to unlock the device with their irises, once these are enrolled. */
++public final class IrisUnlock {
++
++    /** Secure setting, 1 (the default) or 0. */
++    private static final String IRIS_KEYGUARD_ENABLED = "iris_keyguard_enabled";
++
++    private IrisUnlock() {}
++
++    /** Whether the lock screen may use the iris scanner for this user. */
++    public static boolean isEnabled(Context context, int userId) {
++        return Settings.Secure.getIntForUser(context.getContentResolver(),
++                IRIS_KEYGUARD_ENABLED, 1, userId) != 0;
++    }
++
++    /** Lets the lock screen use the iris scanner for this user, or not. */
++    public static boolean setEnabled(Context context, int userId, boolean enabled) {
++        return Settings.Secure.putIntForUser(context.getContentResolver(),
++                IRIS_KEYGUARD_ENABLED, enabled ? 1 : 0, userId);
++    }
++}
+diff --git a/packages/SystemUI/res-keyguard/values/strings.xml b/packages/SystemUI/res-keyguard/values/strings.xml
+index 9e747c7b712b..bcf8b37bcc71 100644
+--- a/packages/SystemUI/res-keyguard/values/strings.xml
++++ b/packages/SystemUI/res-keyguard/values/strings.xml
+@@ -138,6 +138,12 @@
+     <!-- Message shown when user enters wrong PIN/password/pattern below the main message, for ex: "Wrong PIN. Try again" in line 1 and the following text in line 2.  [CHAR LIMIT=70] -->
+     <string name="kg_wrong_input_try_fp_suggestion">Or unlock with fingerprint</string>
+ 
++    <!-- Like kg_wrong_input_try_fp_suggestion, when the user can also unlock with an iris.  [CHAR LIMIT=70] -->
++    <string name="kg_wrong_input_try_fp_or_iris_suggestion">Or unlock with fingerprint or iris</string>
++
++    <!-- Like kg_wrong_input_try_fp_suggestion, when the user can unlock with an iris and not a fingerprint.  [CHAR LIMIT=70] -->
++    <string name="kg_wrong_input_try_iris_suggestion">Or unlock with iris</string>
++
+     <!-- Message shown when user fingerprint is not recognized  [CHAR LIMIT=48] -->
+     <string name="kg_fp_not_recognized">Fingerprint not recognized</string>
+ 
+@@ -171,6 +177,24 @@
+     <!-- Instructions when the user can unlock with PIN/password/pattern or fingerprint from bouncer. [CHAR LIMIT=48]  -->
+     <string name="kg_unlock_with_pattern_or_fp">Unlock with pattern or fingerprint</string>
+ 
++    <!-- Instructions when the user can unlock with PIN/password/pattern, fingerprint or iris from bouncer. [CHAR LIMIT=48]  -->
++    <string name="kg_unlock_with_pin_or_fp_or_iris">Unlock with PIN, fingerprint or iris</string>
++
++    <!-- Instructions when the user can unlock with PIN/password/pattern or iris from bouncer. [CHAR LIMIT=48]  -->
++    <string name="kg_unlock_with_pin_or_iris">Unlock with PIN or iris</string>
++
++    <!-- Instructions when the user can unlock with PIN/password/pattern, fingerprint or iris from bouncer. [CHAR LIMIT=48]  -->
++    <string name="kg_unlock_with_password_or_fp_or_iris">Unlock with password, fingerprint or iris</string>
++
++    <!-- Instructions when the user can unlock with PIN/password/pattern or iris from bouncer. [CHAR LIMIT=48]  -->
++    <string name="kg_unlock_with_password_or_iris">Unlock with password or iris</string>
++
++    <!-- Instructions when the user can unlock with PIN/password/pattern, fingerprint or iris from bouncer. [CHAR LIMIT=48]  -->
++    <string name="kg_unlock_with_pattern_or_fp_or_iris">Unlock with pattern, fingerprint or iris</string>
++
++    <!-- Instructions when the user can unlock with PIN/password/pattern or iris from bouncer. [CHAR LIMIT=48]  -->
++    <string name="kg_unlock_with_pattern_or_iris">Unlock with pattern or iris</string>
++
+     <!-- Message shown when we are on bouncer after Device admin requested lockdown.  [CHAR LIMIT=70] -->
+     <string name="kg_prompt_after_dpm_lock">For added security, device was locked by work policy</string>
+ 
+diff --git a/packages/SystemUI/src/com/android/keyguard/KeyguardUpdateMonitor.java b/packages/SystemUI/src/com/android/keyguard/KeyguardUpdateMonitor.java
+index 437afe5ab153..4188b0ba2c16 100644
+--- a/packages/SystemUI/src/com/android/keyguard/KeyguardUpdateMonitor.java
++++ b/packages/SystemUI/src/com/android/keyguard/KeyguardUpdateMonitor.java
+@@ -125,6 +125,7 @@ import com.android.keyguard.logging.KeyguardUpdateMonitorLogger;
+ import com.android.keyguard.logging.SimLogger;
+ import com.android.settingslib.Utils;
+ import com.android.settingslib.WirelessUtils;
++import com.android.settingslib.iris.IrisUnlock;
+ import com.android.settingslib.fuelgauge.BatteryStatus;
+ import com.android.systemui.CoreStartable;
+ import com.android.systemui.ambient.statusbar.shared.flag.OngoingActivityChipsOnDream;
+@@ -1598,11 +1599,29 @@ public class KeyguardUpdateMonitor implements TrustManager.TrustListener, CoreSt
+         }
+     }
+ 
++    private boolean isIrisUnlockEnabled(int userId) {
++        return mIrisManager != null
++                && IrisUnlock.isEnabled(mContext, userId)
++                && (mDevicePolicyManager.getKeyguardDisabledFeatures(null, userId)
++                        & DevicePolicyManager.KEYGUARD_DISABLE_IRIS) == 0;
++    }
++
++    /**
++     * Whether the user can unlock with an iris now. This asks the iris service for the enrolled
++     * irises, so do not call it often.
++     */
++    public boolean isUnlockWithIrisPossible(int userId) {
++        return isIrisUnlockEnabled(userId)
++                && !isUserInLockdown(userId)
++                && isUnlockingWithBiometricAllowed(false /* isStrongBiometric */)
++                && mIrisManager.hasEnrolledIrises(userId);
++    }
++
+     private boolean shouldListenForIris() {
+-        if (mIrisManager == null) {
++        final int userId = mSelectedUserInteractor.getSelectedUserId();
++        if (!isIrisUnlockEnabled(userId)) {
+             return false;
+         }
+-        final int userId = mSelectedUserInteractor.getSelectedUserId();
+         return mDeviceInteractive
+                 && !mGoingToSleep
+                 && (isKeyguardVisible()
+@@ -1613,9 +1632,7 @@ public class KeyguardUpdateMonitor implements TrustManager.TrustListener, CoreSt
+                 && !isSimPinSecure()
+                 && !isUserInLockdown(userId)
+                 && isUnlockingWithBiometricAllowed(false /* isStrongBiometric */)
+-                && !getUserCanSkipBouncer(userId)
+-                && (mDevicePolicyManager.getKeyguardDisabledFeatures(null, userId)
+-                        & DevicePolicyManager.KEYGUARD_DISABLE_IRIS) == 0;
++                && !getUserCanSkipBouncer(userId);
+     }
+ 
+     private void onIrisAuthenticated(int userId) {
+diff --git a/packages/SystemUI/src/com/android/systemui/bouncer/domain/interactor/BouncerMessageInteractor.kt b/packages/SystemUI/src/com/android/systemui/bouncer/domain/interactor/BouncerMessageInteractor.kt
+index 6209b6df81a1..9183c1644b80 100644
+--- a/packages/SystemUI/src/com/android/systemui/bouncer/domain/interactor/BouncerMessageInteractor.kt
++++ b/packages/SystemUI/src/com/android/systemui/bouncer/domain/interactor/BouncerMessageInteractor.kt
+@@ -111,6 +111,14 @@ constructor(
+             AuthenticationFlags(currentUserId, STRONG_AUTH_NOT_REQUIRED),
+         )
+ 
++    // Looked up again each time the bouncer shows, as the user can add and remove irises or turn
++    // unlocking with them off in between.
++    private val isIrisAuthCurrentlyAllowedOnBouncer: StateFlow<Boolean> =
++        combine(primaryBouncerInteractor.isShowing, authenticationFlags) { _, _ ->
++                updateMonitor.isUnlockWithIrisPossible(currentUserId)
++            }
++            .stateIn(applicationScope, SharingStarted.Eagerly, false)
++
+     private val currentSecurityMode
+         get() = securityModel.getSecurityMode(currentUserId)
+ 
+@@ -149,6 +157,7 @@ constructor(
+                                     currentSecurityMode.toAuthModel(),
+                                     isFingerprintAuthCurrentlyAllowedOnBouncer.value,
+                                     isFaceAuthCurrentlyAllowedOnBouncer.value,
++                                    irisAuthIsAllowed = isIrisAuthCurrentlyAllowedOnBouncer.value,
+                                 )
+                                 .toMessage()
+                     },
+@@ -200,7 +209,12 @@ constructor(
+ 
+     private val initialBouncerMessage: Flow<BouncerMessageModel> =
+         combine(
+-                primaryBouncerInteractor.lastShownSecurityMode, // required to update defaultMessage
++                // required to update defaultMessage
++                combine(
++                    primaryBouncerInteractor.lastShownSecurityMode,
++                    isIrisAuthCurrentlyAllowedOnBouncer,
++                    ::Pair,
++                ),
+                 authenticationFlags,
+                 trustRepository.isCurrentUserTrustManaged,
+                 isAnyBiometricsEnabledAndEnrolled,
+@@ -372,6 +386,7 @@ constructor(
+                     isFingerprintAuthCurrentlyAllowedOnBouncer.value,
+                     isSecureLockDeviceEnabled(),
+                     isDuplicate,
++                    isIrisAuthCurrentlyAllowedOnBouncer.value,
+                 )
+                 .toMessage()
+         )
+@@ -384,6 +399,7 @@ constructor(
+                 secondaryMessage = value,
+                 fpAuthIsAllowed = isFingerprintAuthCurrentlyAllowedOnBouncer.value,
+                 faceAuthIsAllowed = isFaceAuthCurrentlyAllowedOnBouncer.value,
++                irisAuthIsAllowed = isIrisAuthCurrentlyAllowedOnBouncer.value,
+                 isSecureLockDeviceEnabled = isSecureLockDeviceEnabled(),
+             ),
+             BiometricSourceType.FINGERPRINT,
+@@ -397,6 +413,7 @@ constructor(
+                 secondaryMessage = value,
+                 fpAuthIsAllowed = isFingerprintAuthCurrentlyAllowedOnBouncer.value,
+                 faceAuthIsAllowed = isFaceAuthCurrentlyAllowedOnBouncer.value,
++                irisAuthIsAllowed = isIrisAuthCurrentlyAllowedOnBouncer.value,
+             )
+         )
+     }
+@@ -408,6 +425,7 @@ constructor(
+                 secondaryMessage = value,
+                 fpAuthIsAllowed = isFingerprintAuthCurrentlyAllowedOnBouncer.value,
+                 faceAuthIsAllowed = isFaceAuthCurrentlyAllowedOnBouncer.value,
++                irisAuthIsAllowed = isIrisAuthCurrentlyAllowedOnBouncer.value,
+                 isSecureLockDeviceEnabled = isSecureLockDeviceEnabled(),
+             ),
+             BiometricSourceType.FACE,
+@@ -421,6 +439,7 @@ constructor(
+                 secondaryMessage = value,
+                 fpAuthIsAllowed = isFingerprintAuthCurrentlyAllowedOnBouncer.value,
+                 faceAuthIsAllowed = isFaceAuthCurrentlyAllowedOnBouncer.value,
++                irisAuthIsAllowed = isIrisAuthCurrentlyAllowedOnBouncer.value,
+             )
+         )
+     }
+@@ -432,6 +451,7 @@ constructor(
+                     isFingerprintAuthCurrentlyAllowedOnBouncer.value,
+                     isFaceAuthCurrentlyAllowedOnBouncer.value,
+                     isSecureLockDeviceEnabled(),
++                    isIrisAuthCurrentlyAllowedOnBouncer.value,
+                 )
+                 .toMessage()
+ 
+@@ -590,6 +610,7 @@ private fun defaultMessage(
+     fpAuthIsAllowed: Boolean,
+     faceAuthIsAllowed: Boolean,
+     isSecureLockDeviceEnabled: Boolean = false,
++    irisAuthIsAllowed: Boolean = false,
+ ): BouncerMessageModel {
+     if (secureLockDevice() && isSecureLockDeviceEnabled && secondaryMessage != null) {
+         return BouncerMessageModel(
+@@ -610,6 +631,7 @@ private fun defaultMessage(
+                                 fpAuthIsAllowed,
+                                 faceAuthIsAllowed,
+                                 false,
++                                irisAuthIsAllowed,
+                             )
+                             .toMessage()
+                             .message
+diff --git a/packages/SystemUI/src/com/android/systemui/bouncer/shared/model/BouncerMessageStrings.kt b/packages/SystemUI/src/com/android/systemui/bouncer/shared/model/BouncerMessageStrings.kt
+index 99d6e0cd667d..6fdde6a03161 100644
+--- a/packages/SystemUI/src/com/android/systemui/bouncer/shared/model/BouncerMessageStrings.kt
++++ b/packages/SystemUI/src/com/android/systemui/bouncer/shared/model/BouncerMessageStrings.kt
+@@ -67,6 +67,7 @@ object BouncerMessageStrings {
+         fpAuthIsAllowed: Boolean,
+         faceAuthIsAllowed: Boolean = false,
+         secureLockDeviceEnabled: Boolean = false,
++        irisAuthIsAllowed: Boolean = false,
+     ): BouncerMessagePair {
+         if (secureLockDevice() && secureLockDeviceEnabled) {
+             return when (securityMode) {
+@@ -79,17 +80,18 @@ object BouncerMessageStrings {
+             }
+         }
+ 
+-        return Pair(defaultPrimaryMessage(securityMode, fpAuthIsAllowed), 0)
++        return Pair(defaultPrimaryMessage(securityMode, fpAuthIsAllowed, irisAuthIsAllowed), 0)
+     }
+ 
+     private fun defaultPrimaryMessage(
+         securityMode: AuthenticationMethodModel,
+         fpAuthIsAllowed: Boolean,
++        irisAuthIsAllowed: Boolean,
+     ): Int =
+         when (securityMode) {
+-            Pattern -> patternDefaultMessage(fpAuthIsAllowed)
+-            Password -> passwordDefaultMessage(fpAuthIsAllowed)
+-            Pin -> pinDefaultMessage(fpAuthIsAllowed)
++            Pattern -> patternDefaultMessage(fpAuthIsAllowed, irisAuthIsAllowed)
++            Password -> passwordDefaultMessage(fpAuthIsAllowed, irisAuthIsAllowed)
++            Pin -> pinDefaultMessage(fpAuthIsAllowed, irisAuthIsAllowed)
+             else -> 0
+         }
+ 
+@@ -98,9 +100,11 @@ object BouncerMessageStrings {
+         fpAuthIsAllowed: Boolean,
+         secureLockDeviceEnabled: Boolean = false,
+         isDuplicate: Boolean = false,
++        irisAuthIsAllowed: Boolean = false,
+     ): BouncerMessagePair {
+         if (isDuplicate) {
+-            val defaultPrimaryMessage = defaultPrimaryMessage(securityMode, fpAuthIsAllowed)
++            val defaultPrimaryMessage =
++                defaultPrimaryMessage(securityMode, fpAuthIsAllowed, irisAuthIsAllowed)
+             val duplicateMessage = duplicateGuessMessage(securityMode)
+             return if (secureLockDevice() && secureLockDeviceEnabled) {
+                 Pair(R.string.kg_prompt_title_after_secure_lock_device, duplicateMessage)
+@@ -113,7 +117,10 @@ object BouncerMessageStrings {
+             secureLockDevice() && secureLockDeviceEnabled ->
+                 Pair(R.string.kg_prompt_title_after_secure_lock_device, wrongInputMessage)
+             wrongInputMessage != 0 ->
+-                Pair(wrongInputMessage, incorrectSecurityInputSecondaryMessage(fpAuthIsAllowed))
++                Pair(
++                    wrongInputMessage,
++                    incorrectSecurityInputSecondaryMessage(fpAuthIsAllowed, irisAuthIsAllowed),
++                )
+             else -> EmptyMessage
+         }
+     }
+@@ -134,8 +141,17 @@ object BouncerMessageStrings {
+             else -> 0
+         }
+ 
+-    private fun incorrectSecurityInputSecondaryMessage(fpAuthIsAllowed: Boolean): Int {
+-        return if (fpAuthIsAllowed) R.string.kg_wrong_input_try_fp_suggestion else 0
++    private fun incorrectSecurityInputSecondaryMessage(
++        fpAuthIsAllowed: Boolean,
++        irisAuthIsAllowed: Boolean,
++    ): Int {
++        return when {
++            fpAuthIsAllowed && irisAuthIsAllowed ->
++                R.string.kg_wrong_input_try_fp_or_iris_suggestion
++            fpAuthIsAllowed -> R.string.kg_wrong_input_try_fp_suggestion
++            irisAuthIsAllowed -> R.string.kg_wrong_input_try_iris_suggestion
++            else -> 0
++        }
+     }
+ 
+     fun incorrectFingerprintInput(securityMode: AuthenticationMethodModel): BouncerMessagePair {
+@@ -457,18 +473,39 @@ object BouncerMessageStrings {
+ 
+     private infix fun Long.ceilDivide(divisor: Long): Long = (this + divisor - 1) / divisor
+ 
+-    private fun patternDefaultMessage(fingerprintAllowed: Boolean): Int {
+-        return if (fingerprintAllowed) R.string.kg_unlock_with_pattern_or_fp
+-        else R.string.keyguard_enter_pattern
++    private fun patternDefaultMessage(
++        fingerprintAllowed: Boolean,
++        irisAllowed: Boolean = false,
++    ): Int {
++        return when {
++            fingerprintAllowed && irisAllowed -> R.string.kg_unlock_with_pattern_or_fp_or_iris
++            fingerprintAllowed -> R.string.kg_unlock_with_pattern_or_fp
++            irisAllowed -> R.string.kg_unlock_with_pattern_or_iris
++            else -> R.string.keyguard_enter_pattern
++        }
+     }
+ 
+-    private fun pinDefaultMessage(fingerprintAllowed: Boolean): Int {
+-        return if (fingerprintAllowed) R.string.kg_unlock_with_pin_or_fp
+-        else R.string.keyguard_enter_pin
++    private fun pinDefaultMessage(
++        fingerprintAllowed: Boolean,
++        irisAllowed: Boolean = false,
++    ): Int {
++        return when {
++            fingerprintAllowed && irisAllowed -> R.string.kg_unlock_with_pin_or_fp_or_iris
++            fingerprintAllowed -> R.string.kg_unlock_with_pin_or_fp
++            irisAllowed -> R.string.kg_unlock_with_pin_or_iris
++            else -> R.string.keyguard_enter_pin
++        }
+     }
+ 
+-    private fun passwordDefaultMessage(fingerprintAllowed: Boolean): Int {
+-        return if (fingerprintAllowed) R.string.kg_unlock_with_password_or_fp
+-        else R.string.keyguard_enter_password
++    private fun passwordDefaultMessage(
++        fingerprintAllowed: Boolean,
++        irisAllowed: Boolean = false,
++    ): Int {
++        return when {
++            fingerprintAllowed && irisAllowed -> R.string.kg_unlock_with_password_or_fp_or_iris
++            fingerprintAllowed -> R.string.kg_unlock_with_password_or_fp
++            irisAllowed -> R.string.kg_unlock_with_password_or_iris
++            else -> R.string.keyguard_enter_password
++        }
+     }
+ }
