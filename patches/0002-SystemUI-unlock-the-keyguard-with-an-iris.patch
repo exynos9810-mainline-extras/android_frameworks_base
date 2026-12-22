@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+Date: Tue, 22 Dec 2026 19:29:33 +0000
+Subject: [PATCH 2/3] SystemUI: unlock the keyguard with an iris
+
+Scan once when the screen wakes and once when the bouncer comes up. A
+match counts as a weak biometric, like face unlock, so the credential is
+still required after a boot and in lockdown.
+
+Assisted-by: Claude Sonnet 5.6
+Change-Id: I3e80a7ecf50e5f522a6290418cc4a478849b8f70
+Signed-off-by: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+---
+ packages/SystemUI/res/values/iris_strings.xml |  18 +++
+ .../keyguard/KeyguardUpdateMonitor.java       | 152 +++++++++++++++++-
+ .../KeyguardIndicationController.java         |   5 +
+ 3 files changed, 174 insertions(+), 1 deletion(-)
+ create mode 100644 packages/SystemUI/res/values/iris_strings.xml
+
+diff --git a/packages/SystemUI/res/values/iris_strings.xml b/packages/SystemUI/res/values/iris_strings.xml
+new file mode 100644
+index 000000000000..bd6a2b3617fd
+--- /dev/null
++++ b/packages/SystemUI/res/values/iris_strings.xml
+@@ -0,0 +1,18 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!--
++     SPDX-FileCopyrightText: The LineageOS Project
++     SPDX-License-Identifier: Apache-2.0
++-->
++<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
++    <!-- Lock screen messages while the iris is scanned [CHAR LIMIT=60] -->
++    <string name="keyguard_iris_not_detected">Look at the top of your phone</string>
++    <string name="keyguard_iris_too_close">Move the phone farther away</string>
++    <string name="keyguard_iris_too_far">Move the phone closer</string>
++    <string name="keyguard_iris_too_dark">Couldn\u2019t see your eyes. It\u2019s too dark</string>
++    <string name="keyguard_iris_too_bright">Too bright to scan your eyes</string>
++    <string name="keyguard_iris_moved">Hold the phone still</string>
++    <string name="keyguard_iris_eyes_closed">Open your eyes wider</string>
++    <string name="keyguard_iris_failed">Iris not recognized</string>
++    <string name="keyguard_iris_timeout">No iris match. Swipe up to try again</string>
++    <string name="keyguard_iris_lockout">Too many iris attempts. Use your screen lock</string>
++</resources>
+diff --git a/packages/SystemUI/src/com/android/keyguard/KeyguardUpdateMonitor.java b/packages/SystemUI/src/com/android/keyguard/KeyguardUpdateMonitor.java
+index 2fc69dafed82..437afe5ab153 100644
+--- a/packages/SystemUI/src/com/android/keyguard/KeyguardUpdateMonitor.java
++++ b/packages/SystemUI/src/com/android/keyguard/KeyguardUpdateMonitor.java
+@@ -34,6 +34,7 @@ import static android.hardware.biometrics.BiometricFaceConstants.FACE_ERROR_HW_U
+ import static android.hardware.biometrics.BiometricFaceConstants.FACE_ERROR_LOCKOUT_PERMANENT;
+ import static android.hardware.biometrics.BiometricSourceType.FACE;
+ import static android.hardware.biometrics.BiometricSourceType.FINGERPRINT;
++import static android.hardware.biometrics.BiometricSourceType.IRIS;
+ import static android.os.BatteryManager.BATTERY_STATUS_UNKNOWN;
+ import static android.os.BatteryManager.CHARGING_POLICY_DEFAULT;
+ import static android.security.Flags.secureLockDevice;
+@@ -76,6 +77,7 @@ import android.hardware.biometrics.IBiometricEnabledOnKeyguardCallback;
+ import android.hardware.biometrics.SensorProperties;
+ import android.hardware.biometrics.SensorPropertiesInternal;
+ import android.hardware.face.FaceManager;
++import android.hardware.iris.IrisManager;
+ import android.hardware.fingerprint.FingerprintAuthenticateOptions;
+ import android.hardware.fingerprint.FingerprintManager;
+ import android.hardware.fingerprint.FingerprintManager.AuthenticationCallback;
+@@ -508,6 +510,12 @@ public class KeyguardUpdateMonitor implements TrustManager.TrustListener, CoreSt
+ 
+     @VisibleForTesting
+     SparseArray<BiometricAuthenticated> mUserFingerprintAuthenticated = new SparseArray<>();
++    private final SparseBooleanArray mUserIrisAuthenticated = new SparseBooleanArray();
++    @Nullable
++    private final IrisManager mIrisManager;
++    // Set while a scan for an iris runs.
++    @Nullable
++    private CancellationSignal mIrisCancelSignal;
+ 
+     @Override
+     public void onTrustChanged(boolean enabled, boolean newlyUnlocked, int userId, int flags,
+@@ -1494,7 +1502,141 @@ public class KeyguardUpdateMonitor implements TrustManager.TrustListener, CoreSt
+                 && isUnlockingWithBiometricAllowed(fingerprint.mIsStrongBiometric);
+         boolean unlockedByFace = isCurrentUserUnlockedWithFace() && isUnlockingWithBiometricAllowed(
+                 FACE);
+-        return fingerprintAllowed || unlockedByFace;
++        boolean unlockedByIris = mUserIrisAuthenticated.get(userId)
++                && isUnlockingWithBiometricAllowed(false /* isStrongBiometric */);
++        return fingerprintAllowed || unlockedByFace || unlockedByIris;
++    }
++
++    /**
++     * Starts one scan for an iris of the current user, if the keyguard may be left with it. A
++     * scan lasts for as long as the infrared light can be on; it is not repeated by itself.
++     */
++    private void startIrisAuth() {
++        Assert.isMainThread();
++        if (mIrisCancelSignal != null || !shouldListenForIris()) {
++            return;
++        }
++        final int userId = mSelectedUserInteractor.getSelectedUserId();
++        final CancellationSignal cancel = new CancellationSignal();
++        mIrisCancelSignal = cancel;
++        mIrisManager.authenticate(userId, cancel, new IrisManager.AuthenticationCallback() {
++            @Override
++            public void onAuthenticationSucceeded() {
++                mIrisCancelSignal = null;
++                onIrisAuthenticated(userId);
++            }
++
++            @Override
++            public void onAuthenticationFailed() {
++                for (int i = 0; i < mCallbacks.size(); i++) {
++                    KeyguardUpdateMonitorCallback cb = mCallbacks.get(i).get();
++                    if (cb != null) {
++                        cb.onBiometricAuthFailed(IRIS);
++                    }
++                }
++                notifyIrisHelp(IrisManager.IRIS_ACQUIRED_VENDOR, R.string.keyguard_iris_failed);
++            }
++
++            @Override
++            public void onAuthenticationHelp(int helpMsgId) {
++                final int message = switch (helpMsgId) {
++                    case IrisManager.IRIS_ACQUIRED_NOT_DETECTED ->
++                            R.string.keyguard_iris_not_detected;
++                    case IrisManager.IRIS_ACQUIRED_TOO_CLOSE -> R.string.keyguard_iris_too_close;
++                    case IrisManager.IRIS_ACQUIRED_TOO_FAR -> R.string.keyguard_iris_too_far;
++                    case IrisManager.IRIS_ACQUIRED_TOO_DARK -> R.string.keyguard_iris_too_dark;
++                    case IrisManager.IRIS_ACQUIRED_TOO_BRIGHT ->
++                            R.string.keyguard_iris_too_bright;
++                    case IrisManager.IRIS_ACQUIRED_MOVED -> R.string.keyguard_iris_moved;
++                    case IrisManager.IRIS_ACQUIRED_EYES_CLOSED ->
++                            R.string.keyguard_iris_eyes_closed;
++                    default -> 0;
++                };
++                if (message != 0) {
++                    notifyIrisHelp(helpMsgId, message);
++                }
++            }
++
++            @Override
++            public void onAuthenticationError(int errMsgId) {
++                mIrisCancelSignal = null;
++                final int message = switch (errMsgId) {
++                    case IrisManager.IRIS_ERROR_TIMEOUT -> R.string.keyguard_iris_timeout;
++                    case IrisManager.IRIS_ERROR_LOCKOUT,
++                            IrisManager.IRIS_ERROR_LOCKOUT_PERMANENT ->
++                            R.string.keyguard_iris_lockout;
++                    // Nothing enrolled, or nothing the user can do about it.
++                    default -> 0;
++                };
++                mLogger.d("iris authentication error");
++                if (message == 0) {
++                    return;
++                }
++                for (int i = 0; i < mCallbacks.size(); i++) {
++                    KeyguardUpdateMonitorCallback cb = mCallbacks.get(i).get();
++                    if (cb != null) {
++                        cb.onBiometricError(errMsgId, mContext.getString(message), IRIS);
++                    }
++                }
++            }
++        });
++    }
++
++    private void notifyIrisHelp(int helpMsgId, int message) {
++        for (int i = 0; i < mCallbacks.size(); i++) {
++            KeyguardUpdateMonitorCallback cb = mCallbacks.get(i).get();
++            if (cb != null) {
++                cb.onBiometricHelp(helpMsgId, mContext.getString(message), IRIS);
++            }
++        }
++    }
++
++    private void stopIrisAuthIfNotAllowed() {
++        if (mIrisCancelSignal != null && !shouldListenForIris()) {
++            mIrisCancelSignal.cancel();
++            mIrisCancelSignal = null;
++        }
++    }
++
++    private boolean shouldListenForIris() {
++        if (mIrisManager == null) {
++            return false;
++        }
++        final int userId = mSelectedUserInteractor.getSelectedUserId();
++        return mDeviceInteractive
++                && !mGoingToSleep
++                && (isKeyguardVisible()
++                        || (mKeyguardShowing && mPrimaryBouncerIsOrWillBeShowing))
++                && !mKeyguardGoingAway
++                && !mSwitchingUser
++                && mIsSystemUser
++                && !isSimPinSecure()
++                && !isUserInLockdown(userId)
++                && isUnlockingWithBiometricAllowed(false /* isStrongBiometric */)
++                && !getUserCanSkipBouncer(userId)
++                && (mDevicePolicyManager.getKeyguardDisabledFeatures(null, userId)
++                        & DevicePolicyManager.KEYGUARD_DISABLE_IRIS) == 0;
++    }
++
++    private void onIrisAuthenticated(int userId) {
++        Assert.isMainThread();
++        if (userId != mSelectedUserInteractor.getSelectedUserId()
++                || !isUnlockingWithBiometricAllowed(false /* isStrongBiometric */)) {
++            return;
++        }
++        mUserIrisAuthenticated.put(userId, true);
++        if (getUserCanSkipBouncer(userId)) {
++            mTrustManager.unlockedByBiometricForUser(userId, IRIS);
++        }
++        updateFingerprintListeningState(BIOMETRIC_ACTION_UPDATE);
++        mLogger.d("onIrisAuthenticated");
++        for (int i = 0; i < mCallbacks.size(); i++) {
++            KeyguardUpdateMonitorCallback cb = mCallbacks.get(i).get();
++            if (cb != null) {
++                cb.onBiometricAuthenticated(userId, IRIS, false /* isStrongBiometric */);
++            }
++        }
++        reportSuccessfulBiometricUnlock(false /* isStrongBiometric */, userId);
+     }
+ 
+ 
+@@ -2110,6 +2252,7 @@ public class KeyguardUpdateMonitor implements TrustManager.TrustListener, CoreSt
+         Assert.isMainThread();
+ 
+         updateFingerprintListeningState(BIOMETRIC_ACTION_UPDATE);
++        startIrisAuth();
+         requestActiveUnlockFromWakeReason(pmWakeReason, true);
+ 
+         for (int i = 0; i < mCallbacks.size(); i++) {
+@@ -2297,6 +2440,7 @@ public class KeyguardUpdateMonitor implements TrustManager.TrustListener, CoreSt
+         mDreamOverlayCallbackController = dreamOverlayCallbackController;
+         mTelephonyManager = telephonyManager;
+         mDevicePolicyManager = devicePolicyManager;
++        mIrisManager = context.getSystemService(IrisManager.class);
+         mPackageManager = packageManager;
+         mFpm = fingerprintManager;
+         mBiometricManager = biometricManager;
+@@ -2766,6 +2910,7 @@ public class KeyguardUpdateMonitor implements TrustManager.TrustListener, CoreSt
+     }
+ 
+     private void updateFingerprintListeningState(int action) {
++        stopIrisAuthIfNotAllowed();
+         // If this message exists, we should not authenticate again until this message is
+         // consumed by the handler
+         if (mHandler.hasMessages(MSG_BIOMETRIC_AUTHENTICATION_CONTINUE)) {
+@@ -3724,6 +3869,9 @@ public class KeyguardUpdateMonitor implements TrustManager.TrustListener, CoreSt
+                 }
+             }
+             updateFingerprintListeningState(BIOMETRIC_ACTION_UPDATE);
++            if (mPrimaryBouncerIsOrWillBeShowing) {
++                startIrisAuth();
++            }
+         }
+ 
+         if (wasPrimaryBouncerFullyShown != mPrimaryBouncerFullyShown) {
+@@ -3975,7 +4123,9 @@ public class KeyguardUpdateMonitor implements TrustManager.TrustListener, CoreSt
+     private void clearFingerprintRecognized(int unlockedUser) {
+         Assert.isMainThread();
+         mUserFingerprintAuthenticated.clear();
++        mUserIrisAuthenticated.clear();
+         mTrustManager.clearAllBiometricRecognized(FINGERPRINT, unlockedUser);
++        mTrustManager.clearAllBiometricRecognized(IRIS, unlockedUser);
+         mLogger.d("clearFingerprintRecognized");
+ 
+         for (int i = 0; i < mCallbacks.size(); i++) {
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java b/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
+index 78b0da52dfba..d3e73ea18bfe 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
+@@ -22,6 +22,7 @@ import static android.hardware.biometrics.BiometricFaceConstants.FACE_ACQUIRED_S
+ import static android.hardware.biometrics.BiometricFaceConstants.FACE_ACQUIRED_TOO_DARK;
+ import static android.hardware.biometrics.BiometricFaceConstants.FACE_ERROR_TIMEOUT;
+ import static android.hardware.biometrics.BiometricSourceType.FACE;
++import static android.hardware.biometrics.BiometricSourceType.IRIS;
+ import static android.hardware.biometrics.BiometricSourceType.FINGERPRINT;
+ import static android.security.Flags.secureLockDevice;
+ import static android.view.View.GONE;
+@@ -1601,6 +1602,8 @@ public class KeyguardIndicationController {
+                 onFaceAuthError(msgId, errString);
+             } else if (biometricSourceType == FINGERPRINT) {
+                 onFingerprintAuthError(msgId, errString);
++            } else if (biometricSourceType == IRIS) {
++                showErrorMessageNowOrLater(errString, null, IRIS);
+             }
+         }
+ 
+@@ -1675,6 +1678,8 @@ public class KeyguardIndicationController {
+                 if (!mKeyguardBypassController.canBypass()) {
+                     showActionToUnlock();
+                 }
++            } else if (biometricSourceType == IRIS) {
++                showActionToUnlock();
+             }
+         }
+ 

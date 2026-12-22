@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+Date: Tue, 22 Dec 2026 20:57:14 +0000
+Subject: [PATCH 3/3] biometrics: iris: give the iris authenticator its sensor
+ properties
+
+BiometricService asks every registered authenticator for its sensor
+properties when a lockout is reset. IrisAuthenticator returned null, as
+nothing registered an iris sensor in AOSP, so a successful fingerprint
+unlock crashed system_server once the iris sensor was there. Return the
+properties the sensor is registered with.
+
+Assisted-by: Claude Opus 5.6
+Change-Id: I369ad2c7632e3983ebdeb625daa6228ac693a957
+Signed-off-by: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+---
+ .../server/biometrics/sensors/iris/IrisAuthenticator.java   | 6 ++++--
+ .../android/server/biometrics/sensors/iris/IrisService.java | 2 +-
+ 2 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/services/core/java/com/android/server/biometrics/sensors/iris/IrisAuthenticator.java b/services/core/java/com/android/server/biometrics/sensors/iris/IrisAuthenticator.java
+index 76b5c4e8f310..69716e47b0fa 100644
+--- a/services/core/java/com/android/server/biometrics/sensors/iris/IrisAuthenticator.java
++++ b/services/core/java/com/android/server/biometrics/sensors/iris/IrisAuthenticator.java
+@@ -34,9 +34,11 @@ import com.android.server.biometrics.sensors.LockoutTracker;
+  */
+ public final class IrisAuthenticator extends IBiometricAuthenticator.Stub {
+     private final IIrisService mIrisService;
++    private final SensorPropertiesInternal mSensorProperties;
+ 
+-    public IrisAuthenticator(IIrisService irisService, int sensorId) {
++    public IrisAuthenticator(IIrisService irisService, SensorPropertiesInternal properties) {
+         mIrisService = irisService;
++        mSensorProperties = properties;
+     }
+ 
+     @Override
+@@ -48,7 +50,7 @@ public final class IrisAuthenticator extends IBiometricAuthenticator.Stub {
+     @Override
+     public SensorPropertiesInternal getSensorProperties(@NonNull String opPackageName)
+             throws RemoteException {
+-        return null;
++        return mSensorProperties;
+     }
+ 
+     @Override
+diff --git a/services/core/java/com/android/server/biometrics/sensors/iris/IrisService.java b/services/core/java/com/android/server/biometrics/sensors/iris/IrisService.java
+index cb42cdf1bf0e..6c32cb7cbe77 100644
+--- a/services/core/java/com/android/server/biometrics/sensors/iris/IrisService.java
++++ b/services/core/java/com/android/server/biometrics/sensors/iris/IrisService.java
+@@ -120,7 +120,7 @@ public class IrisService extends SystemService {
+                             Utils.propertyStrengthToAuthenticatorStrength(
+                                     hidlSensor.sensorStrength);
+                     final IrisAuthenticator authenticator = new IrisAuthenticator(mServiceWrapper,
+-                            sensorId);
++                            hidlSensor);
+                     try {
+                         biometricService.registerAuthenticator(sensorId, TYPE_IRIS, strength,
+                                 authenticator);

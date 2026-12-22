@@ -1,0 +1,1182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+Date: Tue, 22 Dec 2026 19:29:33 +0000
+Subject: [PATCH 1/3] biometrics: add an iris service for the Lineage iris HAL
+
+IrisManager and IrisService enroll, authenticate, enumerate and remove
+through vendor.lineage.biometrics.iris. The service keeps the lockout,
+as the HAL does not count failed matches.
+
+Assisted-by: Claude Opus 5.6, Claude Sonnet 5.6
+Change-Id: I11622876d2d722293706a0976617ed3010f439f1
+Signed-off-by: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+---
+ .../android/hardware/iris/IIrisService.aidl   |  46 +-
+ .../hardware/iris/IIrisServiceReceiver.aidl   |  17 +
+ core/java/android/hardware/iris/Iris.aidl     |   6 +
+ core/java/android/hardware/iris/Iris.java     |  60 +++
+ .../android/hardware/iris/IrisManager.java    | 331 +++++++++++-
+ services/core/Android.bp                      |   1 +
+ .../server/biometrics/AuthService.java        |  20 +-
+ .../biometrics/sensors/iris/IrisService.java  | 497 +++++++++++++++++-
+ 8 files changed, 962 insertions(+), 16 deletions(-)
+ create mode 100644 core/java/android/hardware/iris/IIrisServiceReceiver.aidl
+ create mode 100644 core/java/android/hardware/iris/Iris.aidl
+ create mode 100644 core/java/android/hardware/iris/Iris.java
+
+diff --git a/core/java/android/hardware/iris/IIrisService.aidl b/core/java/android/hardware/iris/IIrisService.aidl
+index 764f4d448843..a490d20dd01b 100644
+--- a/core/java/android/hardware/iris/IIrisService.aidl
++++ b/core/java/android/hardware/iris/IIrisService.aidl
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright (C) 2018 The Android Open Source Project
++ * Copyright (C) 2026 The LineageOS Project
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -13,13 +13,17 @@
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
+  */
++
+ package android.hardware.iris;
+ 
+ import android.hardware.biometrics.SensorPropertiesInternal;
++import android.hardware.iris.Iris;
++import android.hardware.iris.IIrisServiceReceiver;
++import android.os.IBinder;
+ 
+ /**
+  * Communication channel from client to the iris service. These methods are all require the
+- * MANAGE_BIOMETRIC signature permission.
++ * USE_BIOMETRIC_INTERNAL signature permission.
+  * @hide
+  */
+ interface IIrisService {
+@@ -28,4 +32,42 @@ interface IIrisService {
+     // hidlSensors must be non-null and empty. See AuthService.java
+     @EnforcePermission("USE_BIOMETRIC_INTERNAL")
+     void registerAuthenticators(in List<SensorPropertiesInternal> hidlSensors);
++
++    // True if an iris sensor was configured (config_biometric_sensors).
++    @EnforcePermission("USE_BIOMETRIC_INTERNAL")
++    boolean isHardwareDetected(String opPackageName);
++
++    @EnforcePermission("USE_BIOMETRIC_INTERNAL")
++    List<SensorPropertiesInternal> getSensorPropertiesInternal(String opPackageName);
++
++    // The templates enrolled by userId (asked from the iris HAL, empty while it is not running).
++    @EnforcePermission("USE_BIOMETRIC_INTERNAL")
++    List<Iris> getEnrolledIrises(int userId, String opPackageName);
++
++    // A challenge to be signed into the auth token of the next enrollment, 0 on failure.
++    @EnforcePermission("USE_BIOMETRIC_INTERNAL")
++    long preEnroll(int userId, String opPackageName);
++
++    @EnforcePermission("USE_BIOMETRIC_INTERNAL")
++    void postEnroll(int userId, String opPackageName);
++
++    @EnforcePermission("USE_BIOMETRIC_INTERNAL")
++    void enroll(IBinder token, in byte[] hardwareAuthToken, int userId,
++            IIrisServiceReceiver receiver, String opPackageName);
++
++    @EnforcePermission("USE_BIOMETRIC_INTERNAL")
++    void cancelEnrollment(IBinder token, String opPackageName);
++
++    // Matches the irises of userId until one matches, an error ends the attempt or it is
++    // cancelled. An attempt is bounded by how long the HAL may keep its infrared light on.
++    @EnforcePermission("USE_BIOMETRIC_INTERNAL")
++    void authenticate(IBinder token, int userId, IIrisServiceReceiver receiver,
++            String opPackageName);
++
++    @EnforcePermission("USE_BIOMETRIC_INTERNAL")
++    void cancelAuthentication(IBinder token, String opPackageName);
++
++    @EnforcePermission("USE_BIOMETRIC_INTERNAL")
++    void remove(IBinder token, int irisId, int userId, IIrisServiceReceiver receiver,
++            String opPackageName);
+ }
+diff --git a/core/java/android/hardware/iris/IIrisServiceReceiver.aidl b/core/java/android/hardware/iris/IIrisServiceReceiver.aidl
+new file mode 100644
+index 000000000000..2d6ea1b70e8b
+--- /dev/null
++++ b/core/java/android/hardware/iris/IIrisServiceReceiver.aidl
+@@ -0,0 +1,17 @@
++package android.hardware.iris;
++
++import android.hardware.iris.Iris;
++
++/**
++ * Communication channel from the IrisService back to IrisManager.
++ * @hide
++ */
++oneway interface IIrisServiceReceiver {
++    void onEnrollResult(in Iris iris, int remaining);
++    void onAcquired(int acquiredInfo, int vendorCode);
++    void onPreview(in byte[] image, int width, int height);
++    void onError(int error, int vendorCode);
++    void onRemoved(in Iris iris, int remaining);
++    void onAuthenticated(in Iris iris);
++    void onAuthenticationFailed();
++}
+diff --git a/core/java/android/hardware/iris/Iris.aidl b/core/java/android/hardware/iris/Iris.aidl
+new file mode 100644
+index 000000000000..53ca6a86b007
+--- /dev/null
++++ b/core/java/android/hardware/iris/Iris.aidl
+@@ -0,0 +1,6 @@
++package android.hardware.iris;
++
++/**
++ * @hide
++ */
++parcelable Iris;
+diff --git a/core/java/android/hardware/iris/Iris.java b/core/java/android/hardware/iris/Iris.java
+new file mode 100644
+index 000000000000..c3a4398c4e1d
+--- /dev/null
++++ b/core/java/android/hardware/iris/Iris.java
+@@ -0,0 +1,60 @@
++/*
++ * Copyright (C) 2026 The LineageOS Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package android.hardware.iris;
++
++import android.hardware.biometrics.BiometricAuthenticator;
++import android.os.Parcel;
++import android.os.Parcelable;
++
++/**
++ * Container for iris template metadata.
++ *
++ * @hide
++ */
++public final class Iris extends BiometricAuthenticator.Identifier {
++
++    public Iris(CharSequence name, int irisId, long deviceId) {
++        super(name, irisId, deviceId);
++    }
++
++    private Iris(Parcel in) {
++        super(in.readString(), in.readInt(), in.readLong());
++    }
++
++    @Override
++    public int describeContents() {
++        return 0;
++    }
++
++    @Override
++    public void writeToParcel(Parcel out, int flags) {
++        out.writeString(getName().toString());
++        out.writeInt(getBiometricId());
++        out.writeLong(getDeviceId());
++    }
++
++    public static final @android.annotation.NonNull Parcelable.Creator<Iris> CREATOR =
++            new Parcelable.Creator<Iris>() {
++                public Iris createFromParcel(Parcel in) {
++                    return new Iris(in);
++                }
++
++                public Iris[] newArray(int size) {
++                    return new Iris[size];
++                }
++            };
++}
+diff --git a/core/java/android/hardware/iris/IrisManager.java b/core/java/android/hardware/iris/IrisManager.java
+index 281ac4769a8d..e7c14429fd1c 100644
+--- a/core/java/android/hardware/iris/IrisManager.java
++++ b/core/java/android/hardware/iris/IrisManager.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright (C) 2018 The Android Open Source Project
++ * Copyright (C) 2026 The LineageOS Project
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -11,13 +11,27 @@
+  * distributed under the License is distributed on an "AS IS" BASIS,
+  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  * See the License for the specific language governing permissions and
+- * limitations under the License
++ * limitations under the License.
+  */
+ 
+ package android.hardware.iris;
+ 
++import android.annotation.NonNull;
++import android.annotation.Nullable;
++import android.annotation.RequiresPermission;
+ import android.annotation.SystemService;
+ import android.content.Context;
++import android.hardware.biometrics.SensorPropertiesInternal;
++import android.os.Binder;
++import android.os.CancellationSignal;
++import android.os.Handler;
++import android.os.IBinder;
++import android.os.Looper;
++import android.os.RemoteException;
++import android.util.Slog;
++
++import java.util.ArrayList;
++import java.util.List;
+ 
+ /**
+  * A class that coordinates access to the iris authentication hardware.
+@@ -25,10 +39,323 @@ import android.content.Context;
+  */
+ @SystemService(Context.IRIS_SERVICE)
+ public class IrisManager {
++    private static final String TAG = "IrisManager";
++
++    // Error codes, numerically the same as BiometricConstants.BIOMETRIC_ERROR_*.
++    public static final int IRIS_ERROR_HW_UNAVAILABLE = 1;
++    public static final int IRIS_ERROR_UNABLE_TO_PROCESS = 2;
++    public static final int IRIS_ERROR_TIMEOUT = 3;
++    public static final int IRIS_ERROR_NO_SPACE = 4;
++    public static final int IRIS_ERROR_CANCELED = 5;
++    public static final int IRIS_ERROR_UNABLE_TO_REMOVE = 6;
++    public static final int IRIS_ERROR_LOCKOUT = 7;
++    public static final int IRIS_ERROR_VENDOR = 8;
++    public static final int IRIS_ERROR_LOCKOUT_PERMANENT = 9;
++    public static final int IRIS_ERROR_NO_IRISES = 11;
++    public static final int IRIS_ERROR_HW_NOT_PRESENT = 12;
++
++    // Guidance shown while capturing.
++    public static final int IRIS_ACQUIRED_GOOD = 0;
++    public static final int IRIS_ACQUIRED_NOT_DETECTED = 1;
++    public static final int IRIS_ACQUIRED_TOO_CLOSE = 2;
++    public static final int IRIS_ACQUIRED_TOO_FAR = 3;
++    public static final int IRIS_ACQUIRED_TOO_DARK = 4;
++    public static final int IRIS_ACQUIRED_TOO_BRIGHT = 5;
++    public static final int IRIS_ACQUIRED_MOVED = 6;
++    public static final int IRIS_ACQUIRED_EYES_CLOSED = 7;
++    public static final int IRIS_ACQUIRED_VENDOR = 8;
++
++    private final Context mContext;
++    private final IIrisService mService;
++    private final Handler mHandler;
++
++    /** Callback for enrollment. */
++    public abstract static class EnrollmentCallback {
++        /** An unrecoverable error ended the enrollment. */
++        public void onEnrollmentError(int errMsgId) {}
++
++        /** Guidance for the user, one of IRIS_ACQUIRED_*. */
++        public void onEnrollmentHelp(int helpMsgId) {}
++
++        /** What the sensor sees: {@code width} x {@code height} 8 bit luminance. */
++        public void onEnrollmentPreview(@NonNull byte[] image, int width, int height) {}
++
++        /** A capture was accepted; {@code remaining == 0} means the enrollment is complete. */
++        public void onEnrollmentProgress(int remaining) {}
++    }
++
++    /** Callback for authentication. */
++    public abstract static class AuthenticationCallback {
++        /** An error ended the attempt, one of IRIS_ERROR_*. */
++        public void onAuthenticationError(int errMsgId) {}
++
++        /** Guidance for the user, one of IRIS_ACQUIRED_*. */
++        public void onAuthenticationHelp(int helpMsgId) {}
++
++        /** An iris was seen which is not an enrolled one; the attempt goes on. */
++        public void onAuthenticationFailed() {}
++
++        /** An enrolled iris matched; this ends the attempt. */
++        public void onAuthenticationSucceeded() {}
++    }
++
++    /** Callback for removal. */
++    public abstract static class RemovalCallback {
++        public void onRemovalError(@NonNull Iris iris, int errMsgId) {}
++
++        public void onRemovalSucceeded(@Nullable Iris iris, int remaining) {}
++    }
+ 
+     /**
+      * @hide
+      */
+     public IrisManager(Context context, IIrisService service) {
++        mContext = context;
++        mService = service;
++        mHandler = new Handler(context.getMainLooper());
++    }
++
++    /** True if the device has an iris sensor known to the framework. */
++    @RequiresPermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++    public boolean isHardwareDetected() {
++        if (mService == null) {
++            return false;
++        }
++        try {
++            return mService.isHardwareDetected(mContext.getOpPackageName());
++        } catch (RemoteException e) {
++            throw e.rethrowFromSystemServer();
++        }
++    }
++
++    /** Properties of the iris sensors. */
++    @RequiresPermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++    @NonNull
++    public List<SensorPropertiesInternal> getSensorPropertiesInternal() {
++        if (mService == null) {
++            return new ArrayList<>();
++        }
++        try {
++            return mService.getSensorPropertiesInternal(mContext.getOpPackageName());
++        } catch (RemoteException e) {
++            throw e.rethrowFromSystemServer();
++        }
++    }
++
++    @RequiresPermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++    public boolean hasEnrolledIrises(int userId) {
++        return !getEnrolledIrises(userId).isEmpty();
++    }
++
++    @RequiresPermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++    @NonNull
++    public List<Iris> getEnrolledIrises(int userId) {
++        if (mService == null) {
++            return new ArrayList<>();
++        }
++        try {
++            return mService.getEnrolledIrises(userId, mContext.getOpPackageName());
++        } catch (RemoteException e) {
++            throw e.rethrowFromSystemServer();
++        }
++    }
++
++    /**
++     * A challenge for an enrollment of {@code userId}. The auth token passed to
++     * {@link #enroll} has to be obtained for it.
++     *
++     * @return the challenge, or 0 when the iris HAL cannot provide one
++     */
++    @RequiresPermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++    public long generateChallenge(int userId) {
++        if (mService == null) {
++            return 0;
++        }
++        try {
++            return mService.preEnroll(userId, mContext.getOpPackageName());
++        } catch (RemoteException e) {
++            throw e.rethrowFromSystemServer();
++        }
++    }
++
++    /** Ends the validity of the challenge of {@link #generateChallenge}. */
++    @RequiresPermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++    public void revokeChallenge(int userId) {
++        if (mService == null) {
++            return;
++        }
++        try {
++            mService.postEnroll(userId, mContext.getOpPackageName());
++        } catch (RemoteException e) {
++            throw e.rethrowFromSystemServer();
++        }
++    }
++
++    /**
++     * Enrolls a new iris for {@code userId}.
++     *
++     * @param hardwareAuthToken the token obtained for the challenge by confirming the credential
++     * @param cancel            cancels the enrollment
++     */
++    @RequiresPermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++    public void enroll(int userId, @Nullable byte[] hardwareAuthToken,
++            @Nullable CancellationSignal cancel, @NonNull EnrollmentCallback callback) {
++        if (mService == null) {
++            callback.onEnrollmentError(IRIS_ERROR_HW_NOT_PRESENT);
++            return;
++        }
++        final IBinder token = new Binder();
++        if (cancel != null) {
++            if (cancel.isCanceled()) {
++                return;
++            }
++            cancel.setOnCancelListener(() -> {
++                try {
++                    mService.cancelEnrollment(token, mContext.getOpPackageName());
++                } catch (RemoteException e) {
++                    Slog.w(TAG, "Remote exception while cancelling enrollment", e);
++                }
++            });
++        }
++        try {
++            mService.enroll(token, hardwareAuthToken, userId, new IIrisServiceReceiver.Stub() {
++                @Override
++                public void onEnrollResult(Iris iris, int remaining) {
++                    mHandler.post(() -> callback.onEnrollmentProgress(remaining));
++                }
++
++                @Override
++                public void onAcquired(int acquiredInfo, int vendorCode) {
++                    mHandler.post(() -> callback.onEnrollmentHelp(acquiredInfo));
++                }
++
++                @Override
++                public void onPreview(byte[] image, int width, int height) {
++                    mHandler.post(() -> callback.onEnrollmentPreview(image, width, height));
++                }
++
++                @Override
++                public void onError(int error, int vendorCode) {
++                    mHandler.post(() -> callback.onEnrollmentError(error));
++                }
++
++                @Override
++                public void onRemoved(Iris iris, int remaining) {}
++
++                @Override
++                public void onAuthenticated(Iris iris) {}
++
++                @Override
++                public void onAuthenticationFailed() {}
++            }, mContext.getOpPackageName());
++        } catch (RemoteException e) {
++            throw e.rethrowFromSystemServer();
++        }
++    }
++
++    /**
++     * Makes one attempt at matching an iris of {@code userId}. The callback runs on the main
++     * thread and is not called anymore once {@code cancel} has been cancelled.
++     */
++    @RequiresPermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++    public void authenticate(int userId, @NonNull CancellationSignal cancel,
++            @NonNull AuthenticationCallback callback) {
++        if (cancel.isCanceled()) {
++            return;
++        }
++        if (mService == null) {
++            callback.onAuthenticationError(IRIS_ERROR_HW_NOT_PRESENT);
++            return;
++        }
++        final IBinder token = new Binder();
++        cancel.setOnCancelListener(() -> {
++            try {
++                mService.cancelAuthentication(token, mContext.getOpPackageName());
++            } catch (RemoteException e) {
++                Slog.w(TAG, "Remote exception while cancelling authentication", e);
++            }
++        });
++        try {
++            mService.authenticate(token, userId, new IIrisServiceReceiver.Stub() {
++                private void dispatch(Runnable event) {
++                    mHandler.post(() -> {
++                        if (!cancel.isCanceled()) {
++                            event.run();
++                        }
++                    });
++                }
++
++                @Override
++                public void onAuthenticated(Iris iris) {
++                    dispatch(callback::onAuthenticationSucceeded);
++                }
++
++                @Override
++                public void onAuthenticationFailed() {
++                    dispatch(callback::onAuthenticationFailed);
++                }
++
++                @Override
++                public void onAcquired(int acquiredInfo, int vendorCode) {
++                    dispatch(() -> callback.onAuthenticationHelp(acquiredInfo));
++                }
++
++                @Override
++                public void onError(int error, int vendorCode) {
++                    dispatch(() -> callback.onAuthenticationError(error));
++                }
++
++                @Override
++                public void onEnrollResult(Iris iris, int remaining) {}
++
++                @Override
++                public void onPreview(byte[] image, int width, int height) {}
++
++                @Override
++                public void onRemoved(Iris iris, int remaining) {}
++            }, mContext.getOpPackageName());
++        } catch (RemoteException e) {
++            throw e.rethrowFromSystemServer();
++        }
++    }
++
++    /** Removes one enrolled iris of {@code userId}. */
++    @RequiresPermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++    public void remove(@NonNull Iris iris, int userId, @NonNull RemovalCallback callback) {
++        if (mService == null) {
++            callback.onRemovalError(iris, IRIS_ERROR_HW_NOT_PRESENT);
++            return;
++        }
++        try {
++            mService.remove(new Binder(), iris.getBiometricId(), userId,
++                    new IIrisServiceReceiver.Stub() {
++                        @Override
++                        public void onEnrollResult(Iris i, int remaining) {}
++
++                        @Override
++                        public void onAuthenticated(Iris i) {}
++
++                        @Override
++                        public void onAuthenticationFailed() {}
++
++                        @Override
++                        public void onAcquired(int acquiredInfo, int vendorCode) {}
++
++                        @Override
++                        public void onPreview(byte[] image, int width, int height) {}
++
++                        @Override
++                        public void onError(int error, int vendorCode) {
++                            mHandler.post(() -> callback.onRemovalError(iris, error));
++                        }
++
++                        @Override
++                        public void onRemoved(Iris i, int remaining) {
++                            mHandler.post(() -> callback.onRemovalSucceeded(i, remaining));
++                        }
++                    }, mContext.getOpPackageName());
++        } catch (RemoteException e) {
++            throw e.rethrowFromSystemServer();
++        }
+     }
+ }
+diff --git a/services/core/Android.bp b/services/core/Android.bp
+index 7ce5d205b891..5325731518fd 100644
+--- a/services/core/Android.bp
++++ b/services/core/Android.bp
+@@ -195,6 +195,7 @@ java_library_static {
+         "android.frameworks.vibrator-V1-java", // AIDL
+         "android.frameworks.devicestate-V1-java", // AIDL
+         "android.hardware.authsecret-V1.0-java",
++        "vendor.lineage.biometrics.iris-V1-java",
+         "android.hardware.authsecret-V1-java",
+         "android.hardware.boot-V1.0-java", // HIDL
+         "android.hardware.boot-V1.1-java", // HIDL
+diff --git a/services/core/java/com/android/server/biometrics/AuthService.java b/services/core/java/com/android/server/biometrics/AuthService.java
+index 5314437f50d8..18bda267f41b 100644
+--- a/services/core/java/com/android/server/biometrics/AuthService.java
++++ b/services/core/java/com/android/server/biometrics/AuthService.java
+@@ -957,14 +957,30 @@ public class AuthService extends SystemService {
+         mInjector.publishBinderService(this, mImpl);
+     }
+ 
++    /**
++     * config_biometric_sensors lists every sensor. A modality's service must only see its own
++     * entries: any entry at all makes it register a HIDL sensor, and retry a HAL that is not there.
++     */
++    private String[] ofModality(String[] configStrings, int modality) {
++        final ArrayList<String> matching = new ArrayList<>();
++        for (String config : configStrings) {
++            if (new SensorConfig(config).modality == modality) {
++                matching.add(config);
++            }
++        }
++        return matching.toArray(new String[0]);
++    }
++
+     private void registerAuthenticators() {
+         BiometricHandlerProvider handlerProvider = mInjector.getBiometricHandlerProvider();
+ 
+         registerFingerprintSensors(mInjector.getFingerprintAidlInstances(),
+-                mInjector.getFingerprintConfiguration(getContext()), getContext(),
++                ofModality(mInjector.getFingerprintConfiguration(getContext()),
++                        BiometricAuthenticator.TYPE_FINGERPRINT), getContext(),
+                 mInjector.getFingerprintService(), handlerProvider);
+         registerFaceSensors(mInjector.getFaceAidlInstances(),
+-                mInjector.getFaceConfiguration(getContext()), getContext(),
++                ofModality(mInjector.getFaceConfiguration(getContext()),
++                        BiometricAuthenticator.TYPE_FACE), getContext(),
+                 mInjector.getFaceService(), handlerProvider);
+         registerIrisSensors(mInjector.getIrisConfiguration(getContext()));
+     }
+diff --git a/services/core/java/com/android/server/biometrics/sensors/iris/IrisService.java b/services/core/java/com/android/server/biometrics/sensors/iris/IrisService.java
+index 35ea36c5d56f..cb42cdf1bf0e 100644
+--- a/services/core/java/com/android/server/biometrics/sensors/iris/IrisService.java
++++ b/services/core/java/com/android/server/biometrics/sensors/iris/IrisService.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright (C) 2020 The Android Open Source Project
++ * Copyright (C) 2026 The LineageOS Project
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -13,43 +13,81 @@
+  * See the License for the specific language governing permissions and
+  * limitations under the License.
+  */
+-
+ package com.android.server.biometrics.sensors.iris;
+ 
+-import static android.Manifest.permission.USE_BIOMETRIC_INTERNAL;
+ import static android.hardware.biometrics.BiometricAuthenticator.TYPE_IRIS;
+ 
+ import android.annotation.NonNull;
++import android.annotation.Nullable;
++import android.content.BroadcastReceiver;
+ import android.content.Context;
++import android.content.Intent;
++import android.content.IntentFilter;
+ import android.hardware.biometrics.BiometricManager;
+ import android.hardware.biometrics.IBiometricService;
+ import android.hardware.biometrics.SensorPropertiesInternal;
+ import android.hardware.iris.IIrisService;
++import android.hardware.iris.IIrisServiceReceiver;
++import android.hardware.iris.Iris;
++import android.hardware.iris.IrisManager;
+ import android.os.Handler;
++import android.os.IBinder;
+ import android.os.Process;
+ import android.os.RemoteException;
+ import android.os.ServiceManager;
++import android.os.SystemClock;
+ import android.util.Slog;
++import android.util.SparseIntArray;
++import android.util.SparseLongArray;
++
++import vendor.lineage.biometrics.iris.IIris;
++import vendor.lineage.biometrics.iris.IIrisCallback;
+ 
+ import com.android.server.ServiceThread;
+ import com.android.server.SystemService;
+ import com.android.server.biometrics.Utils;
+ 
++import java.util.ArrayList;
+ import java.util.List;
++import java.util.NoSuchElementException;
++import java.util.concurrent.CopyOnWriteArrayList;
+ 
+ /**
+- * A service to manage multiple clients that want to access the Iris HAL API.
+- * The service is responsible for maintaining a list of clients and dispatching all
+- * iris-related events.
++ * A service to manage multiple clients that want to access the iris authentication hardware.
+  *
+- * TODO: The vendor is expected to fill in the service. See
+- * {@link com.android.server.biometrics.sensors.face.FaceService}
++ * The iris sensor itself, its camera pipeline, the secure-world matcher and the templates are
++ * owned by the iris HAL ({@link IIris}). This service holds the sensors configured in
++ * config_biometric_sensors, registers them with the BiometricService and forwards the enroll /
++ * authenticate / enumerate / remove requests of {@link IrisManager} to the HAL. While the HAL is
++ * not running the requests fail with {@link IrisManager#IRIS_ERROR_HW_UNAVAILABLE}.
++ *
++ * The HAL does not count failed matches, so the lockout is kept here: a short one after every
++ * {@link #FAILURES_PER_TIMED_LOCKOUT} of them, and one which only a new unlock of the device by
++ * other means lifts after {@link #FAILURES_FOR_PERMANENT_LOCKOUT}.
+  */
+ public class IrisService extends SystemService {
+ 
+     private static final String TAG = "IrisService";
++    private static final String HAL_NAME = IIris.DESCRIPTOR + "/default";
++
++    private static final int FAILURES_PER_TIMED_LOCKOUT = 5;
++    private static final int FAILURES_FOR_PERMANENT_LOCKOUT = 20;
++    private static final long TIMED_LOCKOUT_MS = 30_000;
+ 
+     private final IrisServiceWrapper mServiceWrapper;
++    private final List<SensorPropertiesInternal> mSensors = new CopyOnWriteArrayList<>();
++    private final Object mLock = new Object();
++    // Starting an operation waits for the HAL to stop the previous one, so it is done here
++    // and not on the binder thread of the client.
++    private Handler mHalHandler;
++
++    // The running operation, guarded by mLock.
++    private Operation mOperation;
++    // Whose death is being watched, guarded by mLock.
++    private IBinder mWatchedHal;
++    // Failed matches and the end of a timed lockout, by user, guarded by mLock.
++    private final SparseIntArray mFailedAttempts = new SparseIntArray();
++    private final SparseLongArray mLockoutEnd = new SparseLongArray();
+ 
+     /**
+      * Receives the incoming binder calls from IrisManager.
+@@ -58,13 +96,15 @@ public class IrisService extends SystemService {
+         @android.annotation.EnforcePermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
+         @Override // Binder call
+         public void registerAuthenticators(@NonNull List<SensorPropertiesInternal> hidlSensors) {
++            super.registerAuthenticators_enforcePermission();
++
++            mSensors.clear();
++            mSensors.addAll(hidlSensors);
+ 
+             // Some HAL might not be started before the system service and will cause the code below
+             // to wait, and some of the operations below might take a significant amount of time to
+             // complete (calls to the HALs). To avoid blocking the rest of system server we put
+             // this on a background thread.
+-            super.registerAuthenticators_enforcePermission();
+-
+             final ServiceThread thread = new ServiceThread(TAG, Process.THREAD_PRIORITY_BACKGROUND,
+                     true /* allowIo */);
+             thread.start();
+@@ -90,6 +130,239 @@ public class IrisService extends SystemService {
+                 }
+             });
+         }
++
++        @android.annotation.EnforcePermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++        @Override // Binder call
++        public boolean isHardwareDetected(String opPackageName) {
++            super.isHardwareDetected_enforcePermission();
++            return !mSensors.isEmpty();
++        }
++
++        @android.annotation.EnforcePermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++        @Override // Binder call
++        public List<SensorPropertiesInternal> getSensorPropertiesInternal(String opPackageName) {
++            super.getSensorPropertiesInternal_enforcePermission();
++            return new ArrayList<>(mSensors);
++        }
++
++        @android.annotation.EnforcePermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++        @Override // Binder call
++        public List<Iris> getEnrolledIrises(int userId, String opPackageName) {
++            super.getEnrolledIrises_enforcePermission();
++            final List<Iris> irises = new ArrayList<>();
++            final IIris hal = getHal();
++            if (hal == null) {
++                return irises;
++            }
++            try {
++                for (int id : hal.enumerate(userId)) {
++                    irises.add(new Iris("Iris " + id, id, 0 /* deviceId */));
++                }
++            } catch (RemoteException | RuntimeException e) {
++                Slog.e(TAG, "Remote exception while enumerating irises", e);
++            }
++            return irises;
++        }
++
++        @android.annotation.EnforcePermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++        @Override // Binder call
++        public long preEnroll(int userId, String opPackageName) {
++            super.preEnroll_enforcePermission();
++            final IIris hal = getReadyHal();
++            if (hal == null) {
++                return 0;
++            }
++            try {
++                return hal.preEnroll();
++            } catch (RemoteException | RuntimeException e) {
++                Slog.e(TAG, "Remote exception while generating a challenge", e);
++                return 0;
++            }
++        }
++
++        @android.annotation.EnforcePermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++        @Override // Binder call
++        public void postEnroll(int userId, String opPackageName) {
++            super.postEnroll_enforcePermission();
++            final IIris hal = getHal();
++            if (hal == null) {
++                return;
++            }
++            try {
++                hal.postEnroll();
++            } catch (RemoteException | RuntimeException e) {
++                Slog.e(TAG, "Remote exception while revoking the challenge", e);
++            }
++        }
++
++        @android.annotation.EnforcePermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++        @Override // Binder call
++        public void enroll(IBinder token, byte[] hardwareAuthToken, int userId,
++                IIrisServiceReceiver receiver, String opPackageName) {
++            super.enroll_enforcePermission();
++            if (mSensors.isEmpty()) {
++                sendError(receiver, IrisManager.IRIS_ERROR_HW_NOT_PRESENT);
++                return;
++            }
++            start(new Operation(token, userId, receiver),
++                    IrisManager.IRIS_ERROR_HW_UNAVAILABLE,
++                    (hal, operation) -> hal.enroll(hardwareAuthToken, userId, operation));
++        }
++
++        @android.annotation.EnforcePermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++        @Override // Binder call
++        public void cancelEnrollment(IBinder token, String opPackageName) {
++            super.cancelEnrollment_enforcePermission();
++            mHalHandler.post(() -> cancel(token, false /* forget */));
++        }
++
++        @android.annotation.EnforcePermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++        @Override // Binder call
++        public void authenticate(IBinder token, int userId, IIrisServiceReceiver receiver,
++                String opPackageName) {
++            super.authenticate_enforcePermission();
++            if (mSensors.isEmpty()) {
++                sendError(receiver, IrisManager.IRIS_ERROR_HW_NOT_PRESENT);
++                return;
++            }
++            final int lockout = lockoutError(userId);
++            if (lockout != 0) {
++                sendError(receiver, lockout);
++                return;
++            }
++            start(new Operation(token, userId, receiver),
++                    IrisManager.IRIS_ERROR_HW_UNAVAILABLE,
++                    (hal, operation) -> hal.authenticate(0 /* operationId */, userId, operation));
++        }
++
++        @android.annotation.EnforcePermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++        @Override // Binder call
++        public void cancelAuthentication(IBinder token, String opPackageName) {
++            super.cancelAuthentication_enforcePermission();
++            // The client of an authentication does not wait to hear about its cancellation.
++            mHalHandler.post(() -> cancel(token, true /* forget */));
++        }
++
++        @android.annotation.EnforcePermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
++        @Override // Binder call
++        public void remove(IBinder token, int irisId, int userId, IIrisServiceReceiver receiver,
++                String opPackageName) {
++            super.remove_enforcePermission();
++            start(new Operation(token, userId, receiver),
++                    IrisManager.IRIS_ERROR_UNABLE_TO_REMOVE,
++                    (hal, operation) -> hal.remove(userId, irisId, operation));
++        }
++    }
++
++    private interface HalRequest {
++        void send(IIris hal, Operation operation) throws RemoteException;
++    }
++
++    /**
++     * One operation of a client. It is also what the HAL reports to, so that late events of an
++     * operation which has been replaced are not taken for those of the next one.
++     */
++    private final class Operation extends IIrisCallback.Stub {
++        private final IBinder mToken;
++        private final int mUserId;
++        private final IIrisServiceReceiver mReceiver;
++        private final IBinder.DeathRecipient mClientDeath;
++
++        Operation(IBinder token, int userId, IIrisServiceReceiver receiver) {
++            mToken = token;
++            mUserId = userId;
++            mReceiver = receiver;
++            mClientDeath = () -> mHalHandler.post(() -> cancel(token, true /* forget */));
++        }
++
++        @Override
++        public int getInterfaceVersion() {
++            return IIrisCallback.VERSION;
++        }
++
++        @Override
++        public String getInterfaceHash() {
++            return IIrisCallback.HASH;
++        }
++
++        @Override
++        public void onEnrollProgress(int irisId, int remaining) {
++            if (!isCurrent(this)) {
++                return;
++            }
++            try {
++                mReceiver.onEnrollResult(new Iris("Iris " + irisId, irisId, 0), remaining);
++            } catch (RemoteException e) {
++                Slog.w(TAG, "Enroll client died", e);
++            }
++            if (remaining == 0) {
++                end(this);
++            }
++        }
++
++        @Override
++        public void onPreview(byte[] image, int width, int height) {
++            if (!isCurrent(this)) {
++                return;
++            }
++            try {
++                mReceiver.onPreview(image, width, height);
++            } catch (RemoteException e) {
++                Slog.w(TAG, "Client died", e);
++            }
++        }
++
++        @Override
++        public void onAcquired(int acquiredInfo, int vendorCode) {
++            if (!isCurrent(this)) {
++                return;
++            }
++            try {
++                mReceiver.onAcquired(acquiredInfo, vendorCode);
++            } catch (RemoteException e) {
++                Slog.w(TAG, "Client died", e);
++            }
++        }
++
++        @Override
++        public void onAuthenticated(int irisId, byte[] hardwareAuthToken) {
++            if (!isCurrent(this)) {
++                return;
++            }
++            if (irisId == 0) {
++                onFailedMatch(this);
++                return;
++            }
++            // The sensor is not a strong one, so the token is not handed to KeyStore.
++            resetLockout(mUserId);
++            if (end(this)) {
++                try {
++                    mReceiver.onAuthenticated(new Iris("Iris " + irisId, irisId, 0));
++                } catch (RemoteException e) {
++                    Slog.w(TAG, "Client died", e);
++                }
++            }
++        }
++
++        @Override
++        public void onError(int error, int vendorCode) {
++            finish(this, error);
++        }
++
++        @Override
++        public void onRemoved(int irisId, int remaining) {
++            if (!isCurrent(this)) {
++                return;
++            }
++            try {
++                mReceiver.onRemoved(new Iris("Iris " + irisId, irisId, 0), remaining);
++            } catch (RemoteException e) {
++                Slog.w(TAG, "Remove client died", e);
++            }
++            if (remaining == 0) {
++                end(this);
++            }
++        }
+     }
+ 
+     public IrisService(@NonNull Context context) {
+@@ -99,6 +372,210 @@ public class IrisService extends SystemService {
+ 
+     @Override
+     public void onStart() {
++        final ServiceThread thread = new ServiceThread(TAG + "Hal",
++                Process.THREAD_PRIORITY_DEFAULT, true /* allowIo */);
++        thread.start();
++        mHalHandler = new Handler(thread.getLooper());
+         publishBinderService(Context.IRIS_SERVICE, mServiceWrapper);
+     }
++
++    @Override
++    public void onBootPhase(int phase) {
++        if (phase != PHASE_SYSTEM_SERVICES_READY) {
++            return;
++        }
++        // Sent once the keyguard has been left, which takes an authentication.
++        getContext().registerReceiverForAllUsers(new BroadcastReceiver() {
++            @Override
++            public void onReceive(Context context, Intent intent) {
++                resetLockout(getSendingUserId());
++            }
++        }, new IntentFilter(Intent.ACTION_USER_PRESENT), null, mHalHandler);
++    }
++
++    /** Replaces the running operation, if any, by {@code operation}. */
++    private void start(Operation operation, int failure, HalRequest request) {
++        mHalHandler.post(() -> {
++            final IIris hal = getReadyHal();
++            if (hal == null) {
++                sendError(operation.mReceiver, IrisManager.IRIS_ERROR_HW_UNAVAILABLE);
++                return;
++            }
++            final Operation previous;
++            synchronized (mLock) {
++                previous = mOperation;
++                mOperation = operation;
++                watchHalLocked(hal);
++            }
++            if (previous != null) {
++                // The HAL drops what it replaces without a word.
++                release(previous);
++                sendError(previous.mReceiver, IrisManager.IRIS_ERROR_CANCELED);
++            }
++            try {
++                operation.mToken.linkToDeath(operation.mClientDeath, 0);
++            } catch (RemoteException e) {
++                Slog.w(TAG, "The client is gone", e);
++                end(operation);
++                return;
++            }
++            try {
++                request.send(hal, operation);
++            } catch (RemoteException | RuntimeException e) {
++                Slog.e(TAG, "Exception while starting an operation", e);
++                finish(operation, failure);
++            }
++        });
++    }
++
++    /** Cancels the running operation if it is the one of {@code token}. */
++    private void cancel(IBinder token, boolean forget) {
++        final Operation operation;
++        synchronized (mLock) {
++            operation = mOperation;
++        }
++        if (operation == null || operation.mToken != token) {
++            return;
++        }
++        if (forget) {
++            end(operation);
++        }
++        final IIris hal = getHal();
++        if (hal != null) {
++            try {
++                hal.cancel();
++            } catch (RemoteException | RuntimeException e) {
++                Slog.e(TAG, "Remote exception while cancelling", e);
++            }
++        }
++    }
++
++    private boolean isCurrent(Operation operation) {
++        synchronized (mLock) {
++            return mOperation == operation;
++        }
++    }
++
++    /** Forgets {@code operation}; false if it was not the running one anymore. */
++    private boolean end(Operation operation) {
++        synchronized (mLock) {
++            if (mOperation != operation) {
++                return false;
++            }
++            mOperation = null;
++        }
++        release(operation);
++        return true;
++    }
++
++    private static void release(Operation operation) {
++        try {
++            operation.mToken.unlinkToDeath(operation.mClientDeath, 0);
++        } catch (NoSuchElementException e) {
++            // It has not been linked.
++        }
++    }
++
++    /** Ends {@code operation} with {@code error}. */
++    private void finish(Operation operation, int error) {
++        if (end(operation)) {
++            sendError(operation.mReceiver, error);
++        }
++    }
++
++    private void onFailedMatch(Operation operation) {
++        final int lockout;
++        synchronized (mLock) {
++            final int failures = mFailedAttempts.get(operation.mUserId) + 1;
++            mFailedAttempts.put(operation.mUserId, failures);
++            if (failures < FAILURES_FOR_PERMANENT_LOCKOUT
++                    && failures % FAILURES_PER_TIMED_LOCKOUT == 0) {
++                mLockoutEnd.put(operation.mUserId,
++                        SystemClock.elapsedRealtime() + TIMED_LOCKOUT_MS);
++            }
++        }
++        try {
++            operation.mReceiver.onAuthenticationFailed();
++        } catch (RemoteException e) {
++            Slog.w(TAG, "Client died", e);
++        }
++        lockout = lockoutError(operation.mUserId);
++        if (lockout != 0) {
++            mHalHandler.post(() -> {
++                if (isCurrent(operation)) {
++                    cancel(operation.mToken, false /* forget */);
++                    finish(operation, lockout);
++                }
++            });
++        }
++    }
++
++    /** The error to answer an authentication of {@code userId} with, or 0 if it may run. */
++    private int lockoutError(int userId) {
++        synchronized (mLock) {
++            if (mFailedAttempts.get(userId) >= FAILURES_FOR_PERMANENT_LOCKOUT) {
++                return IrisManager.IRIS_ERROR_LOCKOUT_PERMANENT;
++            }
++            return SystemClock.elapsedRealtime() < mLockoutEnd.get(userId)
++                    ? IrisManager.IRIS_ERROR_LOCKOUT : 0;
++        }
++    }
++
++    private void resetLockout(int userId) {
++        synchronized (mLock) {
++            mFailedAttempts.delete(userId);
++            mLockoutEnd.delete(userId);
++        }
++    }
++
++    private void watchHalLocked(IIris hal) {
++        final IBinder halBinder = hal.asBinder();
++        if (halBinder == mWatchedHal) {
++            return;
++        }
++        try {
++            halBinder.linkToDeath(() -> {
++                Slog.e(TAG, "The iris HAL died");
++                final Operation operation;
++                synchronized (mLock) {
++                    operation = mOperation;
++                }
++                if (operation != null) {
++                    finish(operation, IrisManager.IRIS_ERROR_HW_UNAVAILABLE);
++                }
++            }, 0);
++            mWatchedHal = halBinder;
++        } catch (RemoteException e) {
++            Slog.e(TAG, "The iris HAL is gone", e);
++        }
++    }
++
++    private static void sendError(IIrisServiceReceiver receiver, int error) {
++        try {
++            receiver.onError(error, 0 /* vendorCode */);
++        } catch (RemoteException e) {
++            Slog.w(TAG, "Client died while reporting error " + error, e);
++        }
++    }
++
++    /** The iris HAL, or null while it is not running. */
++    @Nullable
++    private static IIris getHal() {
++        return IIris.Stub.asInterface(ServiceManager.checkService(HAL_NAME));
++    }
++
++    /** The iris HAL when its camera and matcher can be used. */
++    @Nullable
++    private static IIris getReadyHal() {
++        final IIris hal = getHal();
++        if (hal == null) {
++            return null;
++        }
++        try {
++            return hal.isReady() ? hal : null;
++        } catch (RemoteException | RuntimeException e) {
++            Slog.e(TAG, "The iris HAL died", e);
++            return null;
++        }
++    }
+ }
