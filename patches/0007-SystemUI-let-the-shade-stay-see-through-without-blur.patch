@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+Date: Thu, 24 Dec 2026 19:07:01 +0000
+Subject: [PATCH 7/7] SystemUI: let the shade stay see-through without blur
+
+With blur turned off the notification shade becomes solid. Add
+config_noBlurShadeAlphaPercent so that a device that turns blur off for
+performance can keep the shade slightly see-through. It defaults to 100,
+which changes nothing.
+
+Assisted-by: Claude Sonnet 5.6
+Change-Id: I619d9c9937e78f5dcba60fe794894e49356c07af
+Signed-off-by: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+---
+ packages/SystemUI/res/values/config.xml           |  4 ++++
+ .../com/android/systemui/shade/ui/ShadeColors.kt  | 14 ++++++++++++--
+ .../systemui/statusbar/phone/ScrimController.java | 15 +++++++++++++++
+ 3 files changed, 31 insertions(+), 2 deletions(-)
+
+diff --git a/packages/SystemUI/res/values/config.xml b/packages/SystemUI/res/values/config.xml
+index 140bb805af52..519cbb573391 100644
+--- a/packages/SystemUI/res/values/config.xml
++++ b/packages/SystemUI/res/values/config.xml
+@@ -28,6 +28,10 @@
+     <!-- For how long the lock screen can be on before the display turns off. -->
+     <integer name="config_lockScreenDisplayTimeout">10000</integer>
+ 
++    <!-- Opacity, in percent, of the notification shade when blur is unavailable. Devices that
++         turn blur off for performance can lower it to keep the shade see-through. -->
++    <integer name="config_noBlurShadeAlphaPercent">100</integer>
++
+     <!-- Vibrator pattern for camera gesture launch. -->
+     <integer-array translatable="false" name="config_cameraLaunchGestureVibePattern">
+         <item>0</item>
+diff --git a/packages/SystemUI/src/com/android/systemui/shade/ui/ShadeColors.kt b/packages/SystemUI/src/com/android/systemui/shade/ui/ShadeColors.kt
+index d9d4feb256a6..a5dc801090f7 100644
+--- a/packages/SystemUI/src/com/android/systemui/shade/ui/ShadeColors.kt
++++ b/packages/SystemUI/src/com/android/systemui/shade/ui/ShadeColors.kt
+@@ -94,9 +94,19 @@ object ShadeColors {
+         return ColorUtils.compositeColors(layerAbove, layerBelow)
+     }
+ 
++    /** Opacity of the shade when there is no blur behind it, from 0 to 1. */
++    @JvmStatic
++    fun noBlurShadeAlpha(context: Context): Float {
++        return context.resources.getInteger(R.integer.config_noBlurShadeAlphaPercent) / 100f
++    }
++
+     @JvmStatic
+     private fun shadePanelFallback(context: Context): Int {
+-        return context.getColor(R.color.shade_panel_fallback)
++        return withNoBlurAlpha(context, context.getColor(R.color.shade_panel_fallback))
++    }
++
++    private fun withNoBlurAlpha(context: Context, color: Int): Int {
++        return ColorUtils.setAlphaComponent(color, (noBlurShadeAlpha(context) * 255).toInt())
+     }
+ 
+     @JvmStatic
+@@ -109,6 +119,6 @@ object ShadeColors {
+ 
+     @JvmStatic
+     private fun notificationScrimFallback(context: Context): Int {
+-        return context.getColor(R.color.notification_scrim_fallback)
++        return withNoBlurAlpha(context, context.getColor(R.color.notification_scrim_fallback))
+     }
+ }
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java
+index 433bccf4c010..71345e725fe3 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java
+@@ -1227,8 +1227,23 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, Dump
+     }
+ 
+ 
++    /**
++     * The scrim drawables ignore the alpha of their tint, so a see-through shade without blur has
++     * to be limited here. Only the shade itself: keyguard, bouncer and AOD keep their alphas.
++     */
++    private void limitShadeAlphaWithoutBlur() {
++        if ((mState != ScrimState.UNLOCKED && mState != ScrimState.SHADE_LOCKED)
++                || isBlurCurrentlySupported()) {
++            return;
++        }
++        float max = ShadeColors.noBlurShadeAlpha(mContext);
++        mBehindAlpha = Math.min(mBehindAlpha, max);
++        mNotificationsAlpha = Math.min(mNotificationsAlpha, max);
++    }
++
+     private void applyAndDispatchState() {
+         applyState();
++        limitShadeAlphaWithoutBlur();
+         if (mUpdatePending) {
+             debugLog("Skipping update because update is already pending");
+             return;

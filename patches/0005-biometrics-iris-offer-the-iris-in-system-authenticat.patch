@@ -1,0 +1,1288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+Date: Thu, 24 Dec 2026 17:35:11 +0000
+Subject: [PATCH 5/7] biometrics: iris: offer the iris in system authentication
+ prompts
+
+BiometricPrompt only ever used the fingerprint sensor. Make the iris
+authenticator a real one, so that BiometricService can start and cancel
+it like any other sensor, and teach the prompt to show it: its own icon
+and animations, its acquired messages, and a fall back to the
+fingerprint sensor once the scan times out.
+
+An iris match is weak. It is offered only when the caller, and the app
+behind a credential confirmation if there is one, are signed with the
+platform key. Other apps, banking apps among them, get the fingerprint
+sensor as before, even if they accept weak biometrics.
+
+Assisted-by: Claude Sonnet 5.6
+Change-Id: I751f8840ff6ecd7c7012aaaeac31b9d11578a978
+Signed-off-by: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+---
+ .../android/hardware/iris/IrisManager.java    |  59 +++++++
+ core/res/res/values/strings.xml               |  14 ++
+ core/res/res/values/symbols.xml               |  11 ++
+ .../res/raw/iris_dialog_authenticating.json   |   1 +
+ .../res/raw/iris_dialog_error_to_idle.json    |   1 +
+ .../res/raw/iris_dialog_idle_static.json      |   1 +
+ .../res/raw/iris_dialog_to_checkmark.json     |   1 +
+ .../res/raw/iris_dialog_to_error.json         |   1 +
+ packages/SystemUI/res/values/iris_strings.xml |   9 +
+ .../shared/model/BiometricModalities.kt       |   4 +
+ .../shared/model/BiometricModality.kt         |   4 +-
+ .../biometrics/shared/model/FaceSensorInfo.kt |   7 +-
+ .../biometrics/AuthContainerView.java         |  31 +++-
+ .../systemui/biometrics/AuthController.java   |  11 +-
+ .../biometrics/BiometricAuthIconAssets.kt     |  10 ++
+ .../ui/binder/BiometricViewBinder.kt          |  35 +++-
+ .../viewmodel/BiometricAuthIconViewModel.kt   |  94 +++++++++--
+ .../ui/viewmodel/PromptViewModel.kt           |  40 ++++-
+ .../server/biometrics/AuthSession.java        |   7 +-
+ .../server/biometrics/PreAuthInfo.java        |  45 ++++-
+ .../com/android/server/biometrics/Utils.java  |   1 -
+ .../sensors/iris/IrisAuthenticator.java       | 156 ++++++++++++++++--
+ .../biometrics/sensors/iris/IrisService.java  |  98 ++++++++---
+ 23 files changed, 568 insertions(+), 73 deletions(-)
+ create mode 100644 packages/SystemUI/res/raw/iris_dialog_authenticating.json
+ create mode 100644 packages/SystemUI/res/raw/iris_dialog_error_to_idle.json
+ create mode 100644 packages/SystemUI/res/raw/iris_dialog_idle_static.json
+ create mode 100644 packages/SystemUI/res/raw/iris_dialog_to_checkmark.json
+ create mode 100644 packages/SystemUI/res/raw/iris_dialog_to_error.json
+
+diff --git a/core/java/android/hardware/iris/IrisManager.java b/core/java/android/hardware/iris/IrisManager.java
+index e7c14429fd1c..c66e7d15cbe2 100644
+--- a/core/java/android/hardware/iris/IrisManager.java
++++ b/core/java/android/hardware/iris/IrisManager.java
+@@ -30,6 +30,8 @@ import android.os.Looper;
+ import android.os.RemoteException;
+ import android.util.Slog;
+ 
++import com.android.internal.R;
++
+ import java.util.ArrayList;
+ import java.util.List;
+ 
+@@ -65,6 +67,63 @@ public class IrisManager {
+     public static final int IRIS_ACQUIRED_EYES_CLOSED = 7;
+     public static final int IRIS_ACQUIRED_VENDOR = 8;
+ 
++    /**
++     * The guidance for an IRIS_ACQUIRED_* value, or null if there is nothing to tell the user.
++     *
++     * @hide
++     */
++    @Nullable
++    public static String getAcquiredString(@NonNull Context context, int acquiredInfo) {
++        final int res;
++        switch (acquiredInfo) {
++            case IRIS_ACQUIRED_NOT_DETECTED:
++                res = R.string.iris_acquired_not_detected;
++                break;
++            case IRIS_ACQUIRED_TOO_CLOSE:
++                res = R.string.iris_acquired_too_close;
++                break;
++            case IRIS_ACQUIRED_TOO_FAR:
++                res = R.string.iris_acquired_too_far;
++                break;
++            case IRIS_ACQUIRED_TOO_DARK:
++                res = R.string.iris_acquired_too_dark;
++                break;
++            case IRIS_ACQUIRED_TOO_BRIGHT:
++                res = R.string.iris_acquired_too_bright;
++                break;
++            case IRIS_ACQUIRED_MOVED:
++                res = R.string.iris_acquired_moved;
++                break;
++            case IRIS_ACQUIRED_EYES_CLOSED:
++                res = R.string.iris_acquired_eyes_closed;
++                break;
++            default:
++                return null;
++        }
++        return context.getString(res);
++    }
++
++    /**
++     * The message for an IRIS_ERROR_* value, empty if there is none.
++     *
++     * @hide
++     */
++    @NonNull
++    public static String getErrorString(@NonNull Context context, int error) {
++        switch (error) {
++            case IRIS_ERROR_HW_UNAVAILABLE:
++                return context.getString(R.string.iris_error_hw_unavailable);
++            case IRIS_ERROR_TIMEOUT:
++                return context.getString(R.string.iris_error_timeout);
++            case IRIS_ERROR_LOCKOUT:
++                return context.getString(R.string.iris_error_lockout);
++            case IRIS_ERROR_LOCKOUT_PERMANENT:
++                return context.getString(R.string.iris_error_lockout_permanent);
++            default:
++                return "";
++        }
++    }
++
+     private final Context mContext;
+     private final IIrisService mService;
+     private final Handler mHandler;
+diff --git a/core/res/res/values/strings.xml b/core/res/res/values/strings.xml
+index 4d98c8b87e07..2309d0207344 100644
+--- a/core/res/res/values/strings.xml
++++ b/core/res/res/values/strings.xml
+@@ -7320,4 +7320,18 @@
+     <string name="do_not_disturb_sync_notification_title">Do not disturb</string>
+     <!-- Notification content for Do not disturb sync [CHAR LIMIT=NONE] -->
+     <string name="do_not_disturb_sync_notification_content">Synced from your nearby device</string>
++
++    <!-- Guidance while the eyes are scanned [CHAR LIMIT=50] -->
++    <string name="iris_acquired_not_detected">Look at the top of your phone</string>
++    <string name="iris_acquired_too_close">Move phone farther away</string>
++    <string name="iris_acquired_too_far">Move phone closer</string>
++    <string name="iris_acquired_too_dark">Too dark to see your eyes</string>
++    <string name="iris_acquired_too_bright">Too bright to scan your eyes</string>
++    <string name="iris_acquired_moved">Hold the phone still</string>
++    <string name="iris_acquired_eyes_closed">Open your eyes wider</string>
++    <!-- Errors of an iris scan [CHAR LIMIT=80] -->
++    <string name="iris_error_hw_unavailable">Iris scanner not available</string>
++    <string name="iris_error_timeout">Couldn\u2019t recognize your irises</string>
++    <string name="iris_error_lockout">Too many attempts. Try again later.</string>
++    <string name="iris_error_lockout_permanent">Too many attempts. Use screen lock instead.</string>
+ </resources>
+diff --git a/core/res/res/values/symbols.xml b/core/res/res/values/symbols.xml
+index f20a2b6a0e74..375e97d788ef 100644
+--- a/core/res/res/values/symbols.xml
++++ b/core/res/res/values/symbols.xml
+@@ -2939,6 +2939,17 @@
+   <java-symbol type="string" name="face_error_hw_not_available" />
+   <java-symbol type="string" name="face_error_no_space" />
+   <java-symbol type="string" name="face_error_timeout" />
++  <java-symbol type="string" name="iris_acquired_not_detected" />
++  <java-symbol type="string" name="iris_acquired_too_close" />
++  <java-symbol type="string" name="iris_acquired_too_far" />
++  <java-symbol type="string" name="iris_acquired_too_dark" />
++  <java-symbol type="string" name="iris_acquired_too_bright" />
++  <java-symbol type="string" name="iris_acquired_moved" />
++  <java-symbol type="string" name="iris_acquired_eyes_closed" />
++  <java-symbol type="string" name="iris_error_hw_unavailable" />
++  <java-symbol type="string" name="iris_error_timeout" />
++  <java-symbol type="string" name="iris_error_lockout" />
++  <java-symbol type="string" name="iris_error_lockout_permanent" />
+   <java-symbol type="array" name="face_error_vendor" />
+   <java-symbol type="string" name="face_error_vendor_unknown" />
+   <java-symbol type="string" name="face_error_canceled" />
+diff --git a/packages/SystemUI/res/raw/iris_dialog_authenticating.json b/packages/SystemUI/res/raw/iris_dialog_authenticating.json
+new file mode 100644
+index 000000000000..249092395346
+--- /dev/null
++++ b/packages/SystemUI/res/raw/iris_dialog_authenticating.json
+@@ -0,0 +1 @@
++{"v":"5.7.13","fr":60,"ip":0,"op":61,"w":68,"h":68,"nm":"iris authenticating","ddd":0,"assets":[],"layers":[{"ddd":0,"ind":1,"ty":4,"nm":".primary","sr":1,"ao":0,"bm":0,"ip":0,"op":1200,"st":0,"shapes":[{"ty":"gr","nm":"Pupil","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-2.2],[2.2,0],[0,2.2],[-2.2,0]],"i":[[-1.21506,0],[0,-1.21506],[1.21506,0],[0,1.21506]],"o":[[1.21506,0],[0,1.21506],[-1.21506,0],[0,-1.21506]],"c":true}}},{"ty":"fl","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"r":1,"nm":"Fill 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2},{"ty":"gr","nm":"Iris","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-5.6],[5.6,0],[0,5.6],[-5.6,0]],"i":[[-3.09288,0],[0,-3.09288],[3.09288,0],[0,3.09288]],"o":[[3.09288,0],[0,3.09288],[-3.09288,0],[0,-3.09288]],"c":true}}},{"ty":"st","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":2},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2},{"ty":"gr","nm":"Scan","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-11.6],[11.6,0],[0,11.6],[-11.6,0]],"i":[[-6.40668,0],[0,-6.40668],[6.40668,0],[0,6.40668]],"o":[[6.40668,0],[0,6.40668],[-6.40668,0],[0,-6.40668]],"c":true}}},{"ty":"tm","s":{"a":0,"k":0},"e":{"a":0,"k":18},"o":{"a":1,"k":[{"t":0,"s":[0],"o":{"x":[0.167],"y":[0.167]},"i":{"x":[0.833],"y":[0.833]}},{"t":60,"s":[360]}]},"m":1,"nm":"Trim Paths 1"},{"ty":"st","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":1.6},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":3},{"ty":"gr","nm":"Scan 2","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-11.6],[11.6,0],[0,11.6],[-11.6,0]],"i":[[-6.40668,0],[0,-6.40668],[6.40668,0],[0,6.40668]],"o":[[6.40668,0],[0,6.40668],[-6.40668,0],[0,-6.40668]],"c":true}}},{"ty":"tm","s":{"a":0,"k":50},"e":{"a":0,"k":68},"o":{"a":1,"k":[{"t":0,"s":[0],"o":{"x":[0.167],"y":[0.167]},"i":{"x":[0.833],"y":[0.833]}},{"t":60,"s":[360]}]},"m":1,"nm":"Trim Paths 1"},{"ty":"st","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":1.6},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":3}],"ks":{"o":{"a":0,"k":100},"r":{"a":0,"k":0},"p":{"a":0,"k":[34,34,0]},"a":{"a":0,"k":[0,0,0]},"s":{"a":0,"k":[106.667,106.667,100]}}},{"ddd":0,"ind":2,"ty":4,"nm":".primary","sr":1,"ao":0,"bm":0,"ip":0,"op":1200,"st":0,"shapes":[{"ty":"gr","nm":"Outline","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-23.8],[23.8,0],[0,23.8],[-23.8,0]],"i":[[-13.14474,0],[0,-13.14474],[13.14474,0],[0,13.14474]],"o":[[13.14474,0],[0,13.14474],[-13.14474,0],[0,-13.14474]],"c":true}}},{"ty":"st","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":2.5},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2}],"ks":{"o":{"a":0,"k":100},"r":{"a":0,"k":0},"p":{"a":0,"k":[34,34,0]},"a":{"a":0,"k":[0,0,0]},"s":{"a":1,"k":[{"t":0,"s":[106.667,106.667,100],"o":{"x":[0.4],"y":[0]},"i":{"x":[0.2],"y":[1]}},{"t":30,"s":[112.00035000000001,112.00035000000001,100],"o":{"x":[0.4],"y":[0]},"i":{"x":[0.2],"y":[1]}},{"t":60,"s":[106.667,106.667,100]}]}}}]}
+\ No newline at end of file
+diff --git a/packages/SystemUI/res/raw/iris_dialog_error_to_idle.json b/packages/SystemUI/res/raw/iris_dialog_error_to_idle.json
+new file mode 100644
+index 000000000000..5f2dfa9970fa
+--- /dev/null
++++ b/packages/SystemUI/res/raw/iris_dialog_error_to_idle.json
+@@ -0,0 +1 @@
++{"v":"5.7.13","fr":60,"ip":0,"op":14,"w":68,"h":68,"nm":"iris error to idle","ddd":0,"assets":[],"layers":[{"ddd":0,"ind":1,"ty":4,"nm":".red100","sr":1,"ao":0,"bm":0,"ip":0,"op":14,"st":0,"shapes":[{"ty":"gr","nm":"Stem","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-10],[0,3]],"i":[[0,0],[0,0]],"o":[[0,0],[0,0]],"c":false}}},{"ty":"st","c":{"a":0,"k":[0.949019610882,0.721568644047,0.709803938866,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":3.2},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2},{"ty":"gr","nm":"Dot","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,7.8],[2.2,10],[0,12.2],[-2.2,10]],"i":[[-1.21506,0],[0,-1.21506],[1.21506,0],[0,1.21506]],"o":[[1.21506,0],[0,1.21506],[-1.21506,0],[0,-1.21506]],"c":true}}},{"ty":"fl","c":{"a":0,"k":[0.949019610882,0.721568644047,0.709803938866,1]},"o":{"a":0,"k":100},"r":1,"nm":"Fill 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2},{"ty":"gr","nm":"Outline","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-23.8],[23.8,0],[0,23.8],[-23.8,0]],"i":[[-13.14474,0],[0,-13.14474],[13.14474,0],[0,13.14474]],"o":[[13.14474,0],[0,13.14474],[-13.14474,0],[0,-13.14474]],"c":true}}},{"ty":"st","c":{"a":0,"k":[0.949019610882,0.721568644047,0.709803938866,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":2.5},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2}],"ks":{"o":{"a":1,"k":[{"t":0,"s":[100],"o":{"x":[0.4],"y":[0]},"i":{"x":[0.2],"y":[1]}},{"t":6,"s":[0]}]},"r":{"a":0,"k":0},"p":{"a":0,"k":[34,34,0]},"a":{"a":0,"k":[0,0,0]},"s":{"a":0,"k":[106.667,106.667,100]}}},{"ddd":0,"ind":2,"ty":4,"nm":".primary","sr":1,"ao":0,"bm":0,"ip":0,"op":14,"st":0,"shapes":[{"ty":"gr","nm":"Pupil","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-2.2],[2.2,0],[0,2.2],[-2.2,0]],"i":[[-1.21506,0],[0,-1.21506],[1.21506,0],[0,1.21506]],"o":[[1.21506,0],[0,1.21506],[-1.21506,0],[0,-1.21506]],"c":true}}},{"ty":"fl","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"r":1,"nm":"Fill 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2},{"ty":"gr","nm":"Iris","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-5.6],[5.6,0],[0,5.6],[-5.6,0]],"i":[[-3.09288,0],[0,-3.09288],[3.09288,0],[0,3.09288]],"o":[[3.09288,0],[0,3.09288],[-3.09288,0],[0,-3.09288]],"c":true}}},{"ty":"st","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":2},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2},{"ty":"gr","nm":"Lids","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[-15.0,0],[0,-9.0],[15.0,0],[0,9.0]],"i":[[0,0],[-7.5,0],[0,0],[7.5,0]],"o":[[0,0],[7.5,0],[0,0],[-7.5,0]],"c":true}}},{"ty":"st","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":2},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2}],"ks":{"o":{"a":1,"k":[{"t":4,"s":[0],"o":{"x":[0.4],"y":[0]},"i":{"x":[0.2],"y":[1]}},{"t":12,"s":[100]}]},"r":{"a":0,"k":0},"p":{"a":0,"k":[34,34,0]},"a":{"a":0,"k":[0,0,0]},"s":{"a":0,"k":[106.667,106.667,100]}}},{"ddd":0,"ind":3,"ty":4,"nm":".primary","sr":1,"ao":0,"bm":0,"ip":0,"op":14,"st":0,"shapes":[{"ty":"gr","nm":"Outline","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-23.8],[23.8,0],[0,23.8],[-23.8,0]],"i":[[-13.14474,0],[0,-13.14474],[13.14474,0],[0,13.14474]],"o":[[13.14474,0],[0,13.14474],[-13.14474,0],[0,-13.14474]],"c":true}}},{"ty":"st","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":2.5},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2}],"ks":{"o":{"a":1,"k":[{"t":0,"s":[0],"o":{"x":[0.4],"y":[0]},"i":{"x":[0.2],"y":[1]}},{"t":8,"s":[100]}]},"r":{"a":0,"k":0},"p":{"a":0,"k":[34,34,0]},"a":{"a":0,"k":[0,0,0]},"s":{"a":0,"k":[106.667,106.667,100]}}}]}
+\ No newline at end of file
+diff --git a/packages/SystemUI/res/raw/iris_dialog_idle_static.json b/packages/SystemUI/res/raw/iris_dialog_idle_static.json
+new file mode 100644
+index 000000000000..9fb41159e7ec
+--- /dev/null
++++ b/packages/SystemUI/res/raw/iris_dialog_idle_static.json
+@@ -0,0 +1 @@
++{"v":"5.7.13","fr":60,"ip":0,"op":14,"w":68,"h":68,"nm":"iris idle","ddd":0,"assets":[],"layers":[{"ddd":0,"ind":1,"ty":4,"nm":".primary","sr":1,"ao":0,"bm":0,"ip":0,"op":14,"st":0,"shapes":[{"ty":"gr","nm":"Pupil","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-2.2],[2.2,0],[0,2.2],[-2.2,0]],"i":[[-1.21506,0],[0,-1.21506],[1.21506,0],[0,1.21506]],"o":[[1.21506,0],[0,1.21506],[-1.21506,0],[0,-1.21506]],"c":true}}},{"ty":"fl","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"r":1,"nm":"Fill 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2},{"ty":"gr","nm":"Iris","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-5.6],[5.6,0],[0,5.6],[-5.6,0]],"i":[[-3.09288,0],[0,-3.09288],[3.09288,0],[0,3.09288]],"o":[[3.09288,0],[0,3.09288],[-3.09288,0],[0,-3.09288]],"c":true}}},{"ty":"st","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":2},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2},{"ty":"gr","nm":"Lids","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[-15.0,0],[0,-9.0],[15.0,0],[0,9.0]],"i":[[0,0],[-7.5,0],[0,0],[7.5,0]],"o":[[0,0],[7.5,0],[0,0],[-7.5,0]],"c":true}}},{"ty":"st","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":2},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2},{"ty":"gr","nm":"Outline","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-23.8],[23.8,0],[0,23.8],[-23.8,0]],"i":[[-13.14474,0],[0,-13.14474],[13.14474,0],[0,13.14474]],"o":[[13.14474,0],[0,13.14474],[-13.14474,0],[0,-13.14474]],"c":true}}},{"ty":"st","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":2.5},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2}],"ks":{"o":{"a":0,"k":100},"r":{"a":0,"k":0},"p":{"a":0,"k":[34,34,0]},"a":{"a":0,"k":[0,0,0]},"s":{"a":0,"k":[106.667,106.667,100]}}}]}
+\ No newline at end of file
+diff --git a/packages/SystemUI/res/raw/iris_dialog_to_checkmark.json b/packages/SystemUI/res/raw/iris_dialog_to_checkmark.json
+new file mode 100644
+index 000000000000..634b11e052eb
+--- /dev/null
++++ b/packages/SystemUI/res/raw/iris_dialog_to_checkmark.json
+@@ -0,0 +1 @@
++{"v":"5.7.13","fr":60,"ip":0,"op":23,"w":68,"h":68,"nm":"iris success","ddd":0,"assets":[],"layers":[{"ddd":0,"ind":1,"ty":4,"nm":".green100","cl":"green100","sr":1,"ks":{"o":{"a":0,"k":100,"ix":11},"r":{"a":0,"k":0,"ix":10},"p":{"a":0,"k":[34,34,0],"ix":2,"l":2},"a":{"a":0,"k":[30,30,0],"ix":1,"l":2},"s":{"a":0,"k":[106.667,106.667,100],"ix":6,"l":2}},"ao":0,"shapes":[{"ty":"gr","it":[{"ind":0,"ty":"sh","ix":1,"ks":{"a":0,"k":{"i":[[0,0],[0,0],[0,0]],"o":[[0,0],[0,0],[0,0]],"v":[[-116,-16.5],[-31.25,68.5],[108.75,-71.5]],"c":false},"ix":2},"nm":"Path 1","mn":"ADBE Vector Shape - Group","hd":false},{"ty":"tm","s":{"a":0,"k":0,"ix":1},"e":{"a":1,"k":[{"i":{"x":[0.155],"y":[1]},"o":{"x":[0.292],"y":[0]},"t":2,"s":[0]},{"t":16,"s":[100]}],"ix":2},"o":{"a":0,"k":0,"ix":3},"m":1,"ix":2,"nm":"Trim Paths 1","mn":"ADBE Vector Filter - Trim","hd":false},{"ty":"st","c":{"a":0,"k":[0.76862745098,0.933333333333,0.81568627451,1],"ix":3},"o":{"a":0,"k":100,"ix":4},"w":{"a":0,"k":20,"ix":5},"lc":1,"lj":1,"ml":4,"bm":0,"nm":"Stroke 1","mn":"ADBE Vector Graphic - Stroke","hd":false},{"ty":"tr","p":{"a":0,"k":[30.1,30.083],"ix":2},"a":{"a":0,"k":[0,0],"ix":1},"s":{"a":1,"k":[{"i":{"x":[0.537,0.537],"y":[1,1]},"o":{"x":[0.333,0.333],"y":[0,0]},"t":2,"s":[8,8]},{"i":{"x":[0.533,0.533],"y":[1,1]},"o":{"x":[0.441,0.441],"y":[0,0]},"t":12,"s":[12.789,12.789]},{"i":{"x":[0.486,0.486],"y":[1,1]},"o":{"x":[0.424,0.424],"y":[0,0]},"t":18,"s":[12.241,12.241]},{"t":22,"s":[12.5,12.5]}],"ix":3},"r":{"a":0,"k":0,"ix":6},"o":{"a":0,"k":100,"ix":7},"sk":{"a":0,"k":0,"ix":4},"sa":{"a":0,"k":0,"ix":5},"nm":"Transform"}],"nm":"Checkmark","np":4,"cix":2,"bm":0,"ix":1,"mn":"ADBE Vector Group","hd":false}],"ip":0,"op":23,"st":0,"bm":0},{"ddd":0,"ind":2,"ty":4,"nm":".green100","cl":"green100","sr":1,"ks":{"o":{"a":0,"k":100,"ix":11},"r":{"a":0,"k":0,"ix":10},"p":{"a":0,"k":[34,34,0],"ix":2,"l":2},"a":{"a":0,"k":[30,30,0],"ix":1,"l":2},"s":{"a":0,"k":[106.667,106.667,100],"ix":6,"l":2}},"ao":0,"shapes":[{"ty":"gr","it":[{"ind":0,"ty":"sh","ix":1,"ks":{"a":0,"k":{"i":[[13.1,0],[0,-13.2],[-13.1,0],[0,13.2]],"o":[[-13.1,0],[0,13.2],[13.1,0],[0,-13.2]],"v":[[-0.05,-23.8],[-23.75,0],[-0.05,23.8],[23.75,0]],"c":true},"ix":2},"nm":"Path 1","mn":"ADBE Vector Shape - Group","hd":false},{"ty":"tm","s":{"a":0,"k":0,"ix":1},"e":{"a":0,"k":100,"ix":2},"o":{"a":0,"k":0,"ix":3},"m":1,"ix":2,"nm":"Trim Paths 1","mn":"ADBE Vector Filter - Trim","hd":false},{"ty":"st","c":{"a":0,"k":[0.768627464771,0.933333337307,0.815686285496,1],"ix":3},"o":{"a":1,"k":[{"i":{"x":[0.833],"y":[0.833]},"o":{"x":[0.167],"y":[0.167]},"t":2,"s":[0]},{"t":7,"s":[100]}],"ix":4},"w":{"a":0,"k":2.5,"ix":5},"lc":1,"lj":1,"ml":4,"bm":0,"nm":"Stroke 1","mn":"ADBE Vector Graphic - Stroke","hd":false},{"ty":"tr","p":{"a":0,"k":[30.05,30],"ix":2},"a":{"a":0,"k":[0,0],"ix":1},"s":{"a":0,"k":[100,100],"ix":3},"r":{"a":0,"k":0,"ix":6},"o":{"a":0,"k":100,"ix":7},"sk":{"a":0,"k":0,"ix":4},"sa":{"a":0,"k":0,"ix":5},"nm":"Transform"}],"nm":"Outline","np":3,"cix":2,"bm":0,"ix":1,"mn":"ADBE Vector Group","hd":false}],"ip":0,"op":23,"st":0,"bm":0},{"ddd":0,"ind":3,"ty":4,"nm":".primary","cl":"primary","sr":1,"ks":{"o":{"a":0,"k":100,"ix":11},"r":{"a":0,"k":0,"ix":10},"p":{"a":0,"k":[34,34,0],"ix":2,"l":2},"a":{"a":0,"k":[30,30,0],"ix":1,"l":2},"s":{"a":0,"k":[106.667,106.667,100],"ix":6,"l":2}},"ao":0,"shapes":[{"ty":"gr","it":[{"ind":0,"ty":"sh","ix":1,"ks":{"a":0,"k":{"i":[[13.1,0],[0,-13.2],[-13.1,0],[0,13.2]],"o":[[-13.1,0],[0,13.2],[13.1,0],[0,-13.2]],"v":[[-0.05,-23.8],[-23.75,0],[-0.05,23.8],[23.75,0]],"c":true},"ix":2},"nm":"Path 1","mn":"ADBE Vector Shape - Group","hd":false},{"ty":"tm","s":{"a":0,"k":0,"ix":1},"e":{"a":0,"k":100,"ix":2},"o":{"a":0,"k":0,"ix":3},"m":1,"ix":2,"nm":"Trim Paths 1","mn":"ADBE Vector Filter - Trim","hd":false},{"ty":"st","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1],"ix":3},"o":{"a":1,"k":[{"i":{"x":[0.833],"y":[0.833]},"o":{"x":[0.167],"y":[0.167]},"t":2,"s":[100]},{"t":7,"s":[0]}],"ix":4},"w":{"a":0,"k":2.5,"ix":5},"lc":1,"lj":1,"ml":4,"bm":0,"nm":"Stroke 1","mn":"ADBE Vector Graphic - Stroke","hd":false},{"ty":"tr","p":{"a":0,"k":[30.05,30],"ix":2},"a":{"a":0,"k":[0,0],"ix":1},"s":{"a":0,"k":[100,100],"ix":3},"r":{"a":0,"k":0,"ix":6},"o":{"a":0,"k":100,"ix":7},"sk":{"a":0,"k":0,"ix":4},"sa":{"a":0,"k":0,"ix":5},"nm":"Transform"}],"nm":"Outline","np":3,"cix":2,"bm":0,"ix":1,"mn":"ADBE Vector Group","hd":false}],"ip":0,"op":23,"st":0,"bm":0},{"ddd":0,"ind":4,"ty":4,"nm":".primary","sr":1,"ao":0,"bm":0,"ip":0,"op":23,"st":0,"shapes":[{"ty":"gr","nm":"Pupil","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-2.2],[2.2,0],[0,2.2],[-2.2,0]],"i":[[-1.21506,0],[0,-1.21506],[1.21506,0],[0,1.21506]],"o":[[1.21506,0],[0,1.21506],[-1.21506,0],[0,-1.21506]],"c":true}}},{"ty":"fl","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"r":1,"nm":"Fill 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2},{"ty":"gr","nm":"Iris","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-5.6],[5.6,0],[0,5.6],[-5.6,0]],"i":[[-3.09288,0],[0,-3.09288],[3.09288,0],[0,3.09288]],"o":[[3.09288,0],[0,3.09288],[-3.09288,0],[0,-3.09288]],"c":true}}},{"ty":"st","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":2},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2},{"ty":"gr","nm":"Lids","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[-15.0,0],[0,-9.0],[15.0,0],[0,9.0]],"i":[[0,0],[-7.5,0],[0,0],[7.5,0]],"o":[[0,0],[7.5,0],[0,0],[-7.5,0]],"c":true}}},{"ty":"st","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":2},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2}],"ks":{"o":{"a":1,"k":[{"t":0,"s":[100],"o":{"x":[0.4],"y":[0]},"i":{"x":[0.2],"y":[1]}},{"t":8,"s":[0]}]},"r":{"a":0,"k":0},"p":{"a":0,"k":[34,34,0]},"a":{"a":0,"k":[0,0,0]},"s":{"a":0,"k":[106.667,106.667,100]}}}]}
+\ No newline at end of file
+diff --git a/packages/SystemUI/res/raw/iris_dialog_to_error.json b/packages/SystemUI/res/raw/iris_dialog_to_error.json
+new file mode 100644
+index 000000000000..8f1184c03024
+--- /dev/null
++++ b/packages/SystemUI/res/raw/iris_dialog_to_error.json
+@@ -0,0 +1 @@
++{"v":"5.7.13","fr":60,"ip":0,"op":20,"w":68,"h":68,"nm":"iris error","ddd":0,"assets":[],"layers":[{"ddd":0,"ind":1,"ty":4,"nm":".red100","sr":1,"ao":0,"bm":0,"ip":0,"op":20,"st":0,"shapes":[{"ty":"gr","nm":"Stem","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-10],[0,3]],"i":[[0,0],[0,0]],"o":[[0,0],[0,0]],"c":false}}},{"ty":"st","c":{"a":0,"k":[0.949019610882,0.721568644047,0.709803938866,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":3.2},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2},{"ty":"gr","nm":"Dot","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,7.8],[2.2,10],[0,12.2],[-2.2,10]],"i":[[-1.21506,0],[0,-1.21506],[1.21506,0],[0,1.21506]],"o":[[1.21506,0],[0,1.21506],[-1.21506,0],[0,-1.21506]],"c":true}}},{"ty":"fl","c":{"a":0,"k":[0.949019610882,0.721568644047,0.709803938866,1]},"o":{"a":0,"k":100},"r":1,"nm":"Fill 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2},{"ty":"gr","nm":"Outline","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-23.8],[23.8,0],[0,23.8],[-23.8,0]],"i":[[-13.14474,0],[0,-13.14474],[13.14474,0],[0,13.14474]],"o":[[13.14474,0],[0,13.14474],[-13.14474,0],[0,-13.14474]],"c":true}}},{"ty":"st","c":{"a":0,"k":[0.949019610882,0.721568644047,0.709803938866,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":2.5},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2}],"ks":{"o":{"a":1,"k":[{"t":2,"s":[0],"o":{"x":[0.4],"y":[0]},"i":{"x":[0.2],"y":[1]}},{"t":13,"s":[100]}]},"r":{"a":0,"k":0},"p":{"a":0,"k":[34,34,0]},"a":{"a":0,"k":[0,0,0]},"s":{"a":0,"k":[106.667,106.667,100]}}},{"ddd":0,"ind":2,"ty":4,"nm":".primary","sr":1,"ao":0,"bm":0,"ip":0,"op":20,"st":0,"shapes":[{"ty":"gr","nm":"Pupil","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-2.2],[2.2,0],[0,2.2],[-2.2,0]],"i":[[-1.21506,0],[0,-1.21506],[1.21506,0],[0,1.21506]],"o":[[1.21506,0],[0,1.21506],[-1.21506,0],[0,-1.21506]],"c":true}}},{"ty":"fl","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"r":1,"nm":"Fill 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2},{"ty":"gr","nm":"Iris","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-5.6],[5.6,0],[0,5.6],[-5.6,0]],"i":[[-3.09288,0],[0,-3.09288],[3.09288,0],[0,3.09288]],"o":[[3.09288,0],[0,3.09288],[-3.09288,0],[0,-3.09288]],"c":true}}},{"ty":"st","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":2},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2},{"ty":"gr","nm":"Lids","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[-15.0,0],[0,-9.0],[15.0,0],[0,9.0]],"i":[[0,0],[-7.5,0],[0,0],[7.5,0]],"o":[[0,0],[7.5,0],[0,0],[-7.5,0]],"c":true}}},{"ty":"st","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":2},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2}],"ks":{"o":{"a":1,"k":[{"t":0,"s":[100],"o":{"x":[0.4],"y":[0]},"i":{"x":[0.2],"y":[1]}},{"t":6,"s":[0]}]},"r":{"a":0,"k":0},"p":{"a":0,"k":[34,34,0]},"a":{"a":0,"k":[0,0,0]},"s":{"a":0,"k":[106.667,106.667,100]}}},{"ddd":0,"ind":3,"ty":4,"nm":".primary","sr":1,"ao":0,"bm":0,"ip":0,"op":20,"st":0,"shapes":[{"ty":"gr","nm":"Outline","it":[{"ty":"sh","ks":{"a":0,"k":{"v":[[0,-23.8],[23.8,0],[0,23.8],[-23.8,0]],"i":[[-13.14474,0],[0,-13.14474],[13.14474,0],[0,13.14474]],"o":[[13.14474,0],[0,13.14474],[-13.14474,0],[0,-13.14474]],"c":true}}},{"ty":"st","c":{"a":0,"k":[0.658823529412,0.780392156863,0.980392156863,1]},"o":{"a":0,"k":100},"w":{"a":0,"k":2.5},"lc":2,"lj":2,"nm":"Stroke 1"},{"ty":"tr","p":{"a":0,"k":[0,0]},"a":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]},"r":{"a":0,"k":0},"o":{"a":0,"k":100}}],"np":2}],"ks":{"o":{"a":1,"k":[{"t":0,"s":[100],"o":{"x":[0.4],"y":[0]},"i":{"x":[0.2],"y":[1]}},{"t":13,"s":[0]}]},"r":{"a":0,"k":0},"p":{"a":0,"k":[34,34,0]},"a":{"a":0,"k":[0,0,0]},"s":{"a":0,"k":[106.667,106.667,100]}}}]}
+\ No newline at end of file
+diff --git a/packages/SystemUI/res/values/iris_strings.xml b/packages/SystemUI/res/values/iris_strings.xml
+index bd6a2b3617fd..50670af3709c 100644
+--- a/packages/SystemUI/res/values/iris_strings.xml
++++ b/packages/SystemUI/res/values/iris_strings.xml
+@@ -15,4 +15,13 @@
+     <string name="keyguard_iris_failed">Iris not recognized</string>
+     <string name="keyguard_iris_timeout">No iris match. Swipe up to try again</string>
+     <string name="keyguard_iris_lockout">Too many iris attempts. Use your screen lock</string>
++
++    <!-- Biometric prompt, while the eyes are scanned [CHAR LIMIT=60] -->
++    <string name="iris_dialog_scan">Look at the top of your phone</string>
++    <string name="iris_dialog_scan_or_touch">Look at your phone or touch the fingerprint sensor</string>
++    <string name="iris_dialog_use_fingerprint_instead">Iris not recognized. Use your fingerprint</string>
++    <!-- Content descriptions of the iris icon of the biometric prompt [CHAR LIMIT=NONE] -->
++    <string name="iris_dialog_icon_description_idle">Iris icon</string>
++    <string name="iris_dialog_icon_description_authenticating">Scanning your irises</string>
++    <string name="iris_dialog_icon_description_authenticated">Iris recognized</string>
+ </resources>
+diff --git a/packages/SystemUI/shared/biometrics/src/com/android/systemui/biometrics/shared/model/BiometricModalities.kt b/packages/SystemUI/shared/biometrics/src/com/android/systemui/biometrics/shared/model/BiometricModalities.kt
+index 08cd485c3c1d..92e4d4a68be0 100644
+--- a/packages/SystemUI/shared/biometrics/src/com/android/systemui/biometrics/shared/model/BiometricModalities.kt
++++ b/packages/SystemUI/shared/biometrics/src/com/android/systemui/biometrics/shared/model/BiometricModalities.kt
+@@ -52,6 +52,10 @@ data class BiometricModalities(
+     val hasFace: Boolean
+         get() = faceSensorInfo != null
+ 
++    /** If the camera biometric which [hasFace] speaks of is the iris sensor. */
++    val hasIris: Boolean
++        get() = faceSensorInfo?.isIris == true
++
+     /** If only face authentication is enabled. */
+     val hasFaceOnly: Boolean
+         get() = faceSensorInfo !== null && fingerprintSensorInfo == null
+diff --git a/packages/SystemUI/shared/biometrics/src/com/android/systemui/biometrics/shared/model/BiometricModality.kt b/packages/SystemUI/shared/biometrics/src/com/android/systemui/biometrics/shared/model/BiometricModality.kt
+index 5344dcc51eda..54b695dad3ef 100644
+--- a/packages/SystemUI/shared/biometrics/src/com/android/systemui/biometrics/shared/model/BiometricModality.kt
++++ b/packages/SystemUI/shared/biometrics/src/com/android/systemui/biometrics/shared/model/BiometricModality.kt
+@@ -30,6 +30,8 @@ enum class BiometricModality {
+ fun Int.asBiometricModality(): BiometricModality =
+     when (this) {
+         BiometricAuthenticator.TYPE_FINGERPRINT -> BiometricModality.Fingerprint
+-        BiometricAuthenticator.TYPE_FACE -> BiometricModality.Face
++        BiometricAuthenticator.TYPE_FACE,
++        // An iris is scanned by a camera, like a face: the prompt treats it as one.
++        BiometricAuthenticator.TYPE_IRIS -> BiometricModality.Face
+         else -> BiometricModality.None
+     }
+diff --git a/packages/SystemUI/shared/biometrics/src/com/android/systemui/biometrics/shared/model/FaceSensorInfo.kt b/packages/SystemUI/shared/biometrics/src/com/android/systemui/biometrics/shared/model/FaceSensorInfo.kt
+index f6800afbb677..12dee2c7d580 100644
+--- a/packages/SystemUI/shared/biometrics/src/com/android/systemui/biometrics/shared/model/FaceSensorInfo.kt
++++ b/packages/SystemUI/shared/biometrics/src/com/android/systemui/biometrics/shared/model/FaceSensorInfo.kt
+@@ -19,8 +19,11 @@ package com.android.systemui.biometrics.shared.model
+ 
+ import android.hardware.face.FaceSensorPropertiesInternal
+ 
+-/** Face sensor property. Represents [android.hardware.face.FaceSensorPropertiesInternal]. */
+-data class FaceSensorInfo(val id: Int, val strength: SensorStrength)
++/**
++ * Face sensor property. Represents [android.hardware.face.FaceSensorPropertiesInternal], or with
++ * [isIris] the iris sensor, which the biometric prompt presents like a face sensor.
++ */
++data class FaceSensorInfo(val id: Int, val strength: SensorStrength, val isIris: Boolean = false)
+ 
+ /**
+  * Convert [android.hardware.face.FaceSensorPropertiesInternal] to corresponding [FaceSensorInfo]
+diff --git a/packages/SystemUI/src/com/android/systemui/biometrics/AuthContainerView.java b/packages/SystemUI/src/com/android/systemui/biometrics/AuthContainerView.java
+index 39375987f901..e8bb5f41d634 100644
+--- a/packages/SystemUI/src/com/android/systemui/biometrics/AuthContainerView.java
++++ b/packages/SystemUI/src/com/android/systemui/biometrics/AuthContainerView.java
+@@ -17,6 +17,7 @@
+ package com.android.systemui.biometrics;
+ 
+ import static android.hardware.biometrics.BiometricAuthenticator.TYPE_FACE;
++import static android.hardware.biometrics.BiometricAuthenticator.TYPE_IRIS;
+ import static android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+ import static android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+ 
+@@ -37,8 +38,10 @@ import android.hardware.biometrics.BiometricAuthenticator.Modality;
+ import android.hardware.biometrics.BiometricConstants;
+ import android.hardware.biometrics.BiometricPrompt;
+ import android.hardware.biometrics.PromptInfo;
++import android.hardware.biometrics.SensorPropertiesInternal;
+ import android.hardware.face.FaceSensorPropertiesInternal;
+ import android.hardware.fingerprint.FingerprintSensorPropertiesInternal;
++import android.hardware.iris.IrisManager;
+ import android.os.Binder;
+ import android.os.IBinder;
+ import android.os.UserManager;
+@@ -71,6 +74,7 @@ import com.android.systemui.biometrics.AuthController.ScaleFactorProvider;
+ import com.android.systemui.biometrics.domain.interactor.PromptSelectorInteractor;
+ import com.android.systemui.biometrics.plugins.AuthContextPlugins;
+ import com.android.systemui.biometrics.shared.model.BiometricModalities;
++import com.android.systemui.biometrics.shared.model.SensorStrength;
+ import com.android.systemui.biometrics.shared.model.FaceSensorInfo;
+ import com.android.systemui.biometrics.shared.model.FingerprintSensorInfo;
+ import com.android.systemui.biometrics.shared.model.PromptKind;
+@@ -351,7 +355,8 @@ public class AuthContainerView extends LinearLayout
+         final FaceSensorPropertiesInternal faceSensorProperties =
+                 Utils.findFirstSensorProperties(faceProps, mConfig.mSensorIds);
+         final FaceSensorInfo faceSensorInfo = faceSensorProperties != null
+-                ? toFaceSensorInfo(faceSensorProperties) : null;
++                ? toFaceSensorInfo(faceSensorProperties)
++                : irisSensorInfo(mContext, mConfig.mSensorIds);
+ 
+         final BiometricModalities biometricModalities = new BiometricModalities(
+                 fingerprintSensorInfo, faceSensorInfo);
+@@ -661,9 +666,10 @@ public class AuthContainerView extends LinearLayout
+ 
+     public void onPointerDown() {
+         if (mBiometricView != null) {
+-            if (mFailedModalities.contains(TYPE_FACE)) {
++            if (mFailedModalities.contains(TYPE_FACE) || mFailedModalities.contains(TYPE_IRIS)) {
+                 Log.d(TAG, "retrying failed modalities (pointer down)");
+                 mFailedModalities.remove(TYPE_FACE);
++                mFailedModalities.remove(TYPE_IRIS);
+                 mBiometricCallback.onButtonTryAgain();
+             }
+         } else {
+@@ -779,6 +785,23 @@ public class AuthContainerView extends LinearLayout
+         }
+     }
+ 
++    /** The iris sensor as the prompt's camera biometric, or null if it is not asked for. */
++    @Nullable
++    private static FaceSensorInfo irisSensorInfo(Context context, int[] sensorIds) {
++        final IrisManager irisManager = context.getSystemService(IrisManager.class);
++        if (irisManager == null) {
++            return null;
++        }
++        for (SensorPropertiesInternal properties : irisManager.getSensorPropertiesInternal()) {
++            for (int sensorId : sensorIds) {
++                if (properties.sensorId == sensorId) {
++                    return new FaceSensorInfo(sensorId, SensorStrength.WEAK, true /* isIris */);
++                }
++            }
++        }
++        return null;
++    }
++
+     private void onDialogAnimatedIn() {
+         if (mContainerState == STATE_PENDING_DISMISS) {
+             Log.d(TAG, "onDialogAnimatedIn(): mPendingDismissDialog=true, dismissing now");
+@@ -792,7 +815,9 @@ public class AuthContainerView extends LinearLayout
+         }
+         mContainerState = STATE_SHOWING;
+         if (mBiometricView != null) {
+-            final boolean delayFingerprint = mBiometricView.isCoex()
++            // An iris scan takes holding the phone up: the fingerprint sensor is not held
++            // back until it has failed.
++            final boolean delayFingerprint = mBiometricView.isCoex() && !mBiometricView.hasIris()
+                     && !mConfig.mRequireConfirmation && mBiometricView.isFingerprintPending();
+             mConfig.mCallback.onDialogAnimatedIn(getRequestId(), !delayFingerprint);
+             mBiometricView.onDialogAnimatedIn(!delayFingerprint);
+diff --git a/packages/SystemUI/src/com/android/systemui/biometrics/AuthController.java b/packages/SystemUI/src/com/android/systemui/biometrics/AuthController.java
+index 052e985063f5..963e86221fe7 100644
+--- a/packages/SystemUI/src/com/android/systemui/biometrics/AuthController.java
++++ b/packages/SystemUI/src/com/android/systemui/biometrics/AuthController.java
+@@ -17,6 +17,7 @@
+ package com.android.systemui.biometrics;
+ 
+ import static android.hardware.biometrics.BiometricAuthenticator.TYPE_FACE;
++import static android.hardware.biometrics.BiometricAuthenticator.TYPE_IRIS;
+ import static android.hardware.biometrics.BiometricAuthenticator.TYPE_FINGERPRINT;
+ import static android.hardware.fingerprint.FingerprintSensorProperties.TYPE_REAR;
+ import static android.hardware.fingerprint.FingerprintSensorProperties.TYPE_UNKNOWN;
+@@ -50,6 +51,7 @@ import android.hardware.face.FaceManager;
+ import android.hardware.face.FaceSensorPropertiesInternal;
+ import android.hardware.face.IFaceAuthenticatorsRegisteredCallback;
+ import android.hardware.fingerprint.FingerprintManager;
++import android.hardware.iris.IrisManager;
+ import android.hardware.fingerprint.FingerprintSensorProperties;
+ import android.hardware.fingerprint.FingerprintSensorPropertiesInternal;
+ import android.hardware.fingerprint.IFingerprintAuthenticatorsRegisteredCallback;
+@@ -1080,7 +1082,11 @@ public class AuthController implements
+     private String getNotRecognizedString(@Modality int modality) {
+         final int messageRes;
+         final int userId = mCurrentDialogArgs.argi1;
+-        if (isFaceAuthEnrolled(userId) && isFingerprintEnrolled(userId)) {
++        if (modality == TYPE_IRIS) {
++            messageRes = isFingerprintEnrolled(userId)
++                    ? com.android.systemui.res.R.string.iris_dialog_use_fingerprint_instead
++                    : com.android.systemui.res.R.string.keyguard_iris_failed;
++        } else if (isFaceAuthEnrolled(userId) && isFingerprintEnrolled(userId)) {
+             messageRes = modality == TYPE_FACE
+                     ? R.string.fingerprint_dialog_use_fingerprint_instead
+                     : R.string.fingerprint_error_not_match;
+@@ -1095,6 +1101,9 @@ public class AuthController implements
+             case TYPE_FACE:
+                 return FaceManager.getErrorString(mContext, error, vendorCode);
+ 
++            case TYPE_IRIS:
++                return IrisManager.getErrorString(mContext, error);
++
+             case TYPE_FINGERPRINT:
+                 return FingerprintManager.getErrorString(mContext, error, vendorCode);
+ 
+diff --git a/packages/SystemUI/src/com/android/systemui/biometrics/BiometricAuthIconAssets.kt b/packages/SystemUI/src/com/android/systemui/biometrics/BiometricAuthIconAssets.kt
+index 495dc826e2c9..435304ec77e3 100644
+--- a/packages/SystemUI/src/com/android/systemui/biometrics/BiometricAuthIconAssets.kt
++++ b/packages/SystemUI/src/com/android/systemui/biometrics/BiometricAuthIconAssets.kt
+@@ -20,6 +20,16 @@ package com.android.systemui.biometrics
+ import com.android.systemui.res.R
+ 
+ object BiometricAuthIconAssets {
++    /** Iris iconView assets for caching */
++    fun getIrisAssetsList(): List<Int> =
++        listOf(
++            R.raw.iris_dialog_idle_static,
++            R.raw.iris_dialog_authenticating,
++            R.raw.iris_dialog_to_checkmark,
++            R.raw.iris_dialog_to_error,
++            R.raw.iris_dialog_error_to_idle,
++        )
++
+     /** Coex iconView assets for caching */
+     fun getCoexAssetsList(hasSfps: Boolean): List<Int> =
+         if (hasSfps) {
+diff --git a/packages/SystemUI/src/com/android/systemui/biometrics/ui/binder/BiometricViewBinder.kt b/packages/SystemUI/src/com/android/systemui/biometrics/ui/binder/BiometricViewBinder.kt
+index 2bbb492c21f2..f580415fbde9 100644
+--- a/packages/SystemUI/src/com/android/systemui/biometrics/ui/binder/BiometricViewBinder.kt
++++ b/packages/SystemUI/src/com/android/systemui/biometrics/ui/binder/BiometricViewBinder.kt
+@@ -184,7 +184,10 @@ object BiometricViewBinder {
+              * [context].
+              */
+             val rawResources =
+-                if (modalities.hasFaceAndFingerprint) {
++                if (modalities.hasIris) {
++                    BiometricAuthIconAssets.getIrisAssetsList() +
++                        if (modalities.hasFingerprint) coexAssets else listOf()
++                } else if (modalities.hasFaceAndFingerprint) {
+                     coexAssets
+                 } else if (modalities.hasFingerprintOnly) {
+                     fingerprintAssets
+@@ -626,7 +629,7 @@ class Spaghetti(
+         applicationScope.launch {
+             viewModel.showTemporaryError(
+                 failureReason,
+-                messageAfterError = modalities.asDefaultHelpMessage(applicationContext),
++                messageAfterError = messageAfterError(failedModality),
+                 authenticateAfterError = modalities.hasFingerprint,
+                 suppressIf = { currentMessage, history ->
+                     modalities.hasFaceAndFingerprint &&
+@@ -647,7 +650,7 @@ class Spaghetti(
+         applicationScope.launch {
+             viewModel.showTemporaryError(
+                 error,
+-                messageAfterError = modalities.asDefaultHelpMessage(applicationContext),
++                messageAfterError = messageAfterError(BiometricModality.None),
+                 authenticateAfterError = modalities.hasFingerprint,
+             )
+             delay(BiometricPrompt.HIDE_DIALOG_DELAY.toLong())
+@@ -655,7 +658,25 @@ class Spaghetti(
+         }
+     }
+ 
++    /** What to say once an error has been shown for a while. */
++    private fun messageAfterError(failedModality: BiometricModality): String {
++        val irisEnded =
++            modalities.hasIris &&
++                (failedModality == BiometricModality.Face || viewModel.isIrisPaused)
++        return if (!irisEnded) {
++            modalities.asDefaultHelpMessage(applicationContext)
++        } else if (modalities.hasFingerprint) {
++            applicationContext.getString(R.string.fingerprint_dialog_touch_sensor)
++        } else {
++            ""
++        }
++    }
++
+     fun onHelp(modality: Int, help: String) {
++        if (modalities.hasIris && modality.asBiometricModality() == BiometricModality.Face) {
++            viewModel.showScanningHint(help)
++            return
++        }
+         if (ignoreUnsuccessfulEventsFrom(modality.asBiometricModality(), "")) {
+             return
+         }
+@@ -664,7 +685,7 @@ class Spaghetti(
+             // help messages from the HAL should be displayed as temporary (i.e. soft) errors
+             viewModel.showTemporaryError(
+                 help,
+-                messageAfterError = modalities.asDefaultHelpMessage(applicationContext),
++                messageAfterError = messageAfterError(BiometricModality.None),
+                 authenticateAfterError = modalities.hasFingerprint,
+                 hapticFeedback = false,
+             )
+@@ -673,7 +694,7 @@ class Spaghetti(
+ 
+     private fun ignoreUnsuccessfulEventsFrom(modality: BiometricModality, message: String) =
+         when {
+-            modalities.hasFaceAndFingerprint ->
++            modalities.hasFaceAndFingerprint && !modalities.hasIris ->
+                 (modality == BiometricModality.Face) &&
+                     !(modalities.isFaceStrong && lockoutErrorStrings.contains(message))
+             else -> false
+@@ -690,6 +711,8 @@ class Spaghetti(
+ 
+     fun isCoex() = modalities.hasFaceAndFingerprint
+ 
++    fun hasIris() = modalities.hasIris
++
+     fun isFaceOnly() = modalities.hasFaceOnly
+ 
+     fun asView() = view
+@@ -700,6 +723,8 @@ class Spaghetti(
+ 
+ private fun BiometricModalities.asDefaultHelpMessage(context: Context): String =
+     when {
++        hasIris && hasFingerprint -> context.getString(R.string.iris_dialog_scan_or_touch)
++        hasIris -> context.getString(R.string.iris_dialog_scan)
+         hasFingerprint -> context.getString(R.string.fingerprint_dialog_touch_sensor)
+         else -> ""
+     }
+diff --git a/packages/SystemUI/src/com/android/systemui/biometrics/ui/viewmodel/BiometricAuthIconViewModel.kt b/packages/SystemUI/src/com/android/systemui/biometrics/ui/viewmodel/BiometricAuthIconViewModel.kt
+index 9b2328583c0a..c19e64c830ff 100644
+--- a/packages/SystemUI/src/com/android/systemui/biometrics/ui/viewmodel/BiometricAuthIconViewModel.kt
++++ b/packages/SystemUI/src/com/android/systemui/biometrics/ui/viewmodel/BiometricAuthIconViewModel.kt
+@@ -73,6 +73,7 @@ constructor(
+         Sfps,
+         NonSfps, // UDFPS, REAR, HOME_BUTTON
+         Face,
++        Iris,
+         SfpsCoex,
+         NonSfpsCoex, // UDFPS, REAR, HOME_BUTTON
+         None,
+@@ -87,7 +88,12 @@ constructor(
+                         BiometricAuthModalities.SfpsCoex
+                     modalities.hasFaceAndFingerprint && !faceMode ->
+                         BiometricAuthModalities.NonSfpsCoex
+-                    modalities.hasFaceOnly || faceMode -> BiometricAuthModalities.Face
++                    modalities.hasFaceOnly || faceMode ->
++                        if (modalities.hasIris) {
++                            BiometricAuthModalities.Iris
++                        } else {
++                            BiometricAuthModalities.Face
++                        }
+                     modalities.hasFingerprintOnly && modalities.hasSfps ->
+                         BiometricAuthModalities.Sfps
+                     modalities.hasFingerprintOnly -> BiometricAuthModalities.NonSfps
+@@ -220,7 +226,8 @@ constructor(
+                             showingError,
+                         )
+                     }
+-                BiometricAuthModalities.Face ->
++                BiometricAuthModalities.Face,
++                BiometricAuthModalities.Iris ->
+                     combine(
+                             isAuthenticated.distinctUntilChanged(),
+                             isAuthenticating.distinctUntilChanged(),
+@@ -235,13 +242,22 @@ constructor(
+                                 isPendingConfirmation: Boolean,
+                                 showingError: Boolean),
+                             previousIconWasError: Boolean ->
+-                            getFaceIconViewAsset(
+-                                previousIconWasError,
+-                                authState,
+-                                isAuthenticating,
+-                                isPendingConfirmation,
+-                                showingError,
+-                            )
++                            if (modalities == BiometricAuthModalities.Iris) {
++                                getIrisIconViewAsset(
++                                    previousIconWasError,
++                                    authState.isAuthenticated,
++                                    isAuthenticating,
++                                    showingError,
++                                )
++                            } else {
++                                getFaceIconViewAsset(
++                                    previousIconWasError,
++                                    authState,
++                                    isAuthenticating,
++                                    isPendingConfirmation,
++                                    showingError,
++                                )
++                            }
+                         }
+                 BiometricAuthModalities.NonSfpsCoex ->
+                     combine(
+@@ -352,7 +368,10 @@ constructor(
+             hasUdfps,
+             udfpsSensorWidth,
+             udfpsSensorHeight ->
+-            if (modalities == BiometricAuthModalities.Face) {
++            if (
++                modalities == BiometricAuthModalities.Face ||
++                    modalities == BiometricAuthModalities.Iris
++            ) {
+                 Pair(faceIconWidth, faceIconHeight)
+             } else if (hasUdfps) {
+                 Pair(udfpsSensorWidth, udfpsSensorHeight)
+@@ -396,12 +415,25 @@ constructor(
+                             showingError,
+                         )
+                     }
+-                BiometricAuthModalities.Face ->
++                BiometricAuthModalities.Face,
++                BiometricAuthModalities.Iris ->
+                     combine(isAuthenticated, isAuthenticating, showingError) {
+                         authState: PromptAuthState,
+                         isAuthenticating: Boolean,
+                         showingError: Boolean ->
+-                        getFaceIconContentDescriptionId(authState, isAuthenticating, showingError)
++                        if (modalities == BiometricAuthModalities.Iris) {
++                            getIrisIconContentDescriptionId(
++                                authState,
++                                isAuthenticating,
++                                showingError,
++                            )
++                        } else {
++                            getFaceIconContentDescriptionId(
++                                authState,
++                                isAuthenticating,
++                                showingError,
++                            )
++                        }
+                     }
+                 else -> emptyFlow()
+             }
+@@ -439,7 +471,8 @@ constructor(
+                             showingError,
+                         )
+                     }
+-                BiometricAuthModalities.Face ->
++                BiometricAuthModalities.Face,
++                BiometricAuthModalities.Iris ->
+                     combine(isAuthenticated, isAuthenticating, showingError, ::Triple).sample(
+                         previousIconWasError
+                     ) {
+@@ -486,7 +519,8 @@ constructor(
+     val shouldLoopIconView: Flow<Boolean> =
+         activeBiometricAuthType.flatMapLatest { modalities ->
+             when (modalities) {
+-                BiometricAuthModalities.Face -> isAuthenticating
++                BiometricAuthModalities.Face,
++                BiometricAuthModalities.Iris -> isAuthenticating
+                 BiometricAuthModalities.Sfps,
+                 BiometricAuthModalities.NonSfps,
+                 BiometricAuthModalities.SfpsCoex,
+@@ -634,6 +668,38 @@ constructor(
+         }
+     }
+ 
++    @RawRes
++    fun getIrisIconViewAsset(
++        previousIconWasError: Boolean,
++        isAuthenticated: Boolean,
++        isAuthenticating: Boolean,
++        showingError: Boolean,
++    ): Int {
++        return if (isAuthenticated) {
++            R.raw.iris_dialog_to_checkmark
++        } else if (isAuthenticating) {
++            R.raw.iris_dialog_authenticating
++        } else if (showingError) {
++            R.raw.iris_dialog_to_error
++        } else if (previousIconWasError) {
++            R.raw.iris_dialog_error_to_idle
++        } else {
++            R.raw.iris_dialog_idle_static
++        }
++    }
++
++    fun getIrisIconContentDescriptionId(
++        authState: PromptAuthState,
++        isAuthenticating: Boolean,
++        showingError: Boolean,
++    ): Int =
++        when {
++            authState.isAuthenticated -> R.string.iris_dialog_icon_description_authenticated
++            isAuthenticating -> R.string.iris_dialog_icon_description_authenticating
++            showingError -> R.string.keyguard_iris_failed
++            else -> R.string.iris_dialog_icon_description_idle
++        }
++
+     @RawRes
+     fun getCoexIconViewAsset(
+         previousIconWasError: Boolean,
+diff --git a/packages/SystemUI/src/com/android/systemui/biometrics/ui/viewmodel/PromptViewModel.kt b/packages/SystemUI/src/com/android/systemui/biometrics/ui/viewmodel/PromptViewModel.kt
+index 2e5963e93bc6..3636141ddc31 100644
+--- a/packages/SystemUI/src/com/android/systemui/biometrics/ui/viewmodel/PromptViewModel.kt
++++ b/packages/SystemUI/src/com/android/systemui/biometrics/ui/viewmodel/PromptViewModel.kt
+@@ -175,6 +175,11 @@ constructor(
+ 
+     private val _fingerprintStartMode = MutableStateFlow(FingerprintStartMode.Pending)
+ 
++    // Set once an iris scan has ended without a match, until it is tried again
++    private val _irisPaused = MutableStateFlow(false)
++    val isIrisPaused: Boolean
++        get() = _irisPaused.value
++
+     /** Fingerprint sensor state. */
+     val fingerprintStartMode: StateFlow<FingerprintStartMode> = _fingerprintStartMode.asStateFlow()
+ 
+@@ -265,6 +270,8 @@ constructor(
+                     forceLarge -> PromptSize.LARGE
+                     forceMedium || currentView == BiometricPromptView.CREDENTIAL ->
+                         PromptSize.MEDIUM
++                    // The user has to be told to hold the phone up to the eyes
++                    modalities.hasIris -> PromptSize.MEDIUM
+                     modalities.hasFaceOnly && !confirmationRequired -> PromptSize.SMALL
+                     modalities.hasFaceAndFingerprint &&
+                         !confirmationRequired &&
+@@ -314,13 +321,19 @@ constructor(
+      * confirmation is required), or if user has only fingerprint enrolled, or only face enrolled.
+      */
+     val faceMode: Flow<Boolean> =
+-        combine(modalities, isConfirmationRequired, fingerprintStartMode) {
++        combine(modalities, isConfirmationRequired, fingerprintStartMode, _irisPaused) {
+                 modalities,
+                 isConfirmationRequired,
+-                fingerprintStartMode ->
++                fingerprintStartMode,
++                irisPaused ->
+                 modalities.hasFaceAndFingerprint &&
+-                    !isConfirmationRequired &&
+-                    fingerprintStartMode == FingerprintStartMode.Pending
++                    if (modalities.hasIris) {
++                        // The fingerprint sensor runs alongside: the iris is shown while it scans
++                        !irisPaused
++                    } else {
++                        !isConfirmationRequired &&
++                            fingerprintStartMode == FingerprintStartMode.Pending
++                    }
+             }
+             .distinctUntilChanged()
+ 
+@@ -689,6 +702,9 @@ constructor(
+         }
+ 
+         _canTryAgainNow.value = supportsRetry(failedModality)
++        if (failedModality == BiometricModality.Face && modalities.first().hasIris) {
++            _irisPaused.value = true
++        }
+ 
+         val suppress = suppressIf(_message.value, history)
+         history.failure(failedModality)
+@@ -731,6 +747,16 @@ constructor(
+     private fun supportsRetry(failedModality: BiometricModality) =
+         failedModality == BiometricModality.Face
+ 
++    /** Guidance while an iris is scanned: the scan goes on, unlike after an error. */
++    fun showScanningHint(message: String) {
++        if (_isAuthenticated.value.isAuthenticated || !_isAuthenticating.value) {
++            return
++        }
++        if (message.isNotBlank()) {
++            _message.value = PromptMessage.Help(message)
++        }
++    }
++
+     /**
+      * Show a persistent help message.
+      *
+@@ -789,6 +815,7 @@ constructor(
+         // reset the try again button(s) after the user attempts a retry
+         if (isRetry) {
+             _canTryAgainNow.value = false
++            _irisPaused.value = false
+         }
+ 
+         messageJob?.cancel()
+@@ -839,8 +866,9 @@ constructor(
+     private suspend fun needsExplicitConfirmation(modality: BiometricModality): Boolean {
+         val confirmationRequired = isConfirmationRequired.first()
+ 
+-        // Only worry about confirmationRequired if face was used to unlock
+-        if (modality == BiometricModality.Face) {
++        // Only worry about confirmationRequired if face was used to unlock. An iris scan is
++        // deliberate and needs no confirmation.
++        if (modality == BiometricModality.Face && !modalities.first().hasIris) {
+             return confirmationRequired
+         }
+         // fingerprint only never requires confirmation
+diff --git a/services/core/java/com/android/server/biometrics/AuthSession.java b/services/core/java/com/android/server/biometrics/AuthSession.java
+index ee2f0fc2fe35..796f939de53e 100644
+--- a/services/core/java/com/android/server/biometrics/AuthSession.java
++++ b/services/core/java/com/android/server/biometrics/AuthSession.java
+@@ -19,6 +19,7 @@ package com.android.server.biometrics;
+ import static android.Manifest.permission.USE_BIOMETRIC_INTERNAL;
+ import static android.hardware.biometrics.BiometricAuthenticator.TYPE_FACE;
+ import static android.hardware.biometrics.BiometricAuthenticator.TYPE_FINGERPRINT;
++import static android.hardware.biometrics.BiometricAuthenticator.TYPE_IRIS;
+ import static android.hardware.biometrics.BiometricAuthenticator.TYPE_NONE;
+ import static android.hardware.biometrics.BiometricFingerprintConstants.FINGERPRINT_ACQUIRED_VENDOR;
+ import static android.hardware.biometrics.BiometricFingerprintConstants.FINGERPRINT_ACQUIRED_VENDOR_BASE;
+@@ -57,6 +58,7 @@ import android.hardware.biometrics.IIdentityCheckStateListener;
+ import android.hardware.biometrics.PromptInfo;
+ import android.hardware.face.FaceManager;
+ import android.hardware.fingerprint.FingerprintManager;
++import android.hardware.iris.IrisManager;
+ import android.hardware.fingerprint.FingerprintSensorPropertiesInternal;
+ import android.os.IBinder;
+ import android.os.RemoteException;
+@@ -779,7 +781,8 @@ public final class AuthSession implements IBinder.DeathRecipient {
+     private boolean pauseSensorIfSupported(int sensorId) {
+         boolean isSensorCancelling = sensorIdToState(sensorId) == STATE_CANCELING;
+         // If the sensor is locked out, canceling sensors operation is handled in onErrorReceived()
+-        if (sensorIdToModality(sensorId) == TYPE_FACE && !isSensorCancelling) {
++        final @Modality int modality = sensorIdToModality(sensorId);
++        if ((modality == TYPE_FACE || modality == TYPE_IRIS) && !isSensorCancelling) {
+             cancelAllSensors(sensor -> sensor.id == sensorId);
+             return true;
+         }
+@@ -1122,6 +1125,8 @@ public final class AuthSession implements IBinder.DeathRecipient {
+                 return FingerprintManager.getAcquiredString(mContext, acquiredInfo, vendorCode);
+             case BiometricAuthenticator.TYPE_FACE:
+                 return FaceManager.getAuthHelpMessage(mContext, acquiredInfo, vendorCode);
++            case BiometricAuthenticator.TYPE_IRIS:
++                return IrisManager.getAcquiredString(mContext, acquiredInfo);
+             default:
+                 return null;
+         }
+diff --git a/services/core/java/com/android/server/biometrics/PreAuthInfo.java b/services/core/java/com/android/server/biometrics/PreAuthInfo.java
+index 8ddd960e8f9c..dd408214055e 100644
+--- a/services/core/java/com/android/server/biometrics/PreAuthInfo.java
++++ b/services/core/java/com/android/server/biometrics/PreAuthInfo.java
+@@ -27,13 +27,17 @@ import android.annotation.IntDef;
+ import android.annotation.NonNull;
+ import android.app.admin.DevicePolicyManager;
+ import android.app.trust.ITrustManager;
++import android.content.ComponentName;
+ import android.content.Context;
++import android.content.pm.PackageManager;
+ import android.hardware.biometrics.BiometricAuthenticator;
+ import android.hardware.biometrics.BiometricManager;
+ import android.hardware.biometrics.Flags;
+ import android.hardware.biometrics.IdentityCheckInfo;
+ import android.hardware.biometrics.PromptInfo;
++import android.os.Binder;
+ import android.os.RemoteException;
++import android.os.UserHandle;
+ import android.os.UserManager;
+ import android.util.Pair;
+ import android.util.Slog;
+@@ -174,11 +178,13 @@ class PreAuthInfo {
+         if (biometricRequested) {
+             for (BiometricSensor sensor : sensors) {
+ 
+-                @AuthenticatorStatus int status = getStatusForBiometricAuthenticator(
+-                        devicePolicyManager, settingObserver, sensor, effectiveUserId,
+-                        opPackageName, checkDevicePolicyManager, requestedStrength,
+-                        promptInfo.getAllowedSensorIds(), promptInfo.isIgnoreEnrollmentState(),
+-                        biometricCameraManager);
++                @AuthenticatorStatus int status = sensor.modality == TYPE_IRIS
++                        && !isForPlatform(context, opPackageName, promptInfo)
++                        ? BIOMETRIC_NO_HARDWARE
++                        : getStatusForBiometricAuthenticator(devicePolicyManager, settingObserver,
++                                sensor, effectiveUserId, opPackageName, checkDevicePolicyManager,
++                                requestedStrength, promptInfo.getAllowedSensorIds(),
++                                promptInfo.isIgnoreEnrollmentState(), biometricCameraManager);
+ 
+                 Slog.d(TAG, "Package: " + opPackageName
+                         + " Sensor ID: " + sensor.id
+@@ -236,6 +242,35 @@ class PreAuthInfo {
+                 isOnlyMandatoryBiometricsRequested, isMandatoryBiometricsAuthentication);
+     }
+ 
++    /**
++     * Whether the request is the system's own, and not made for another app. The iris sensor is
++     * only offered to those: an app, such as a bank's, gets the fingerprint sensor even if it
++     * accepts weak biometrics.
++     */
++    private static boolean isForPlatform(Context context, String opPackageName,
++            PromptInfo promptInfo) {
++        if (!isPlatformPackage(context, opPackageName)) {
++            return false;
++        }
++        // Set by Settings when it confirms the screen lock on behalf of the app which asked.
++        final ComponentName realCaller =
++                promptInfo.getRealCallerForConfirmDeviceCredentialActivity();
++        return realCaller == null || isPlatformPackage(context, realCaller.getPackageName());
++    }
++
++    private static boolean isPlatformPackage(Context context, String packageName) {
++        final long identity = Binder.clearCallingIdentity();
++        try {
++            return context.getPackageManager()
++                    .getApplicationInfoAsUser(packageName, 0, UserHandle.USER_SYSTEM)
++                    .isSignedWithPlatformKey();
++        } catch (PackageManager.NameNotFoundException e) {
++            return false;
++        } finally {
++            Binder.restoreCallingIdentity(identity);
++        }
++    }
++
+     private static boolean updateAuthenticatorsIfIdentityCheckIsActive(PromptInfo promptInfo,
+             int effectiveUserId, ITrustManager trustManager,
+             BiometricService.SettingObserver settingObserver) {
+diff --git a/services/core/java/com/android/server/biometrics/Utils.java b/services/core/java/com/android/server/biometrics/Utils.java
+index b9c99a35b570..704ba669b0ac 100644
+--- a/services/core/java/com/android/server/biometrics/Utils.java
++++ b/services/core/java/com/android/server/biometrics/Utils.java
+@@ -440,7 +440,6 @@ public class Utils {
+     static boolean isConfirmationSupported(@BiometricAuthenticator.Modality int modality) {
+         switch (modality) {
+             case BiometricAuthenticator.TYPE_FACE:
+-            case BiometricAuthenticator.TYPE_IRIS:
+                 return true;
+             default:
+                 return false;
+diff --git a/services/core/java/com/android/server/biometrics/sensors/iris/IrisAuthenticator.java b/services/core/java/com/android/server/biometrics/sensors/iris/IrisAuthenticator.java
+index 69716e47b0fa..089e67213bf4 100644
+--- a/services/core/java/com/android/server/biometrics/sensors/iris/IrisAuthenticator.java
++++ b/services/core/java/com/android/server/biometrics/sensors/iris/IrisAuthenticator.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright (C) 2020 The Android Open Source Project
++ * Copyright (C) 2026 The LineageOS Project
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -17,30 +17,141 @@
+ package com.android.server.biometrics.sensors.iris;
+ 
+ import android.annotation.NonNull;
++import android.annotation.Nullable;
++import android.hardware.biometrics.BiometricConstants;
+ import android.hardware.biometrics.IBiometricAuthenticator;
+ import android.hardware.biometrics.IBiometricSensorReceiver;
+ import android.hardware.biometrics.IInvalidationCallback;
+ import android.hardware.biometrics.ITestSession;
+ import android.hardware.biometrics.ITestSessionCallback;
+ import android.hardware.biometrics.SensorPropertiesInternal;
+-import android.hardware.iris.IIrisService;
++import android.hardware.iris.IIrisServiceReceiver;
++import android.hardware.iris.Iris;
++import android.hardware.iris.IrisManager;
+ import android.os.IBinder;
+ import android.os.RemoteException;
++import android.util.Slog;
+ 
+ import com.android.server.biometrics.sensors.LockoutTracker;
+ 
+ /**
+- * TODO(b/141025588): Add JavaDoc.
++ * The iris sensor as BiometricPrompt sees it. An authentication is prepared with a cookie,
++ * started once the prompt asks for it, and runs as an operation of {@link IrisService}, like
++ * those of IrisManager's clients.
++ *
++ * An error which only concerns the iris sensor is reported as a timeout: BiometricPrompt then
++ * offers to try again and leaves the other sensors running, where any other error would take
++ * the whole prompt down.
+  */
+ public final class IrisAuthenticator extends IBiometricAuthenticator.Stub {
+-    private final IIrisService mIrisService;
++    private static final String TAG = "IrisAuthenticator";
++
++    private final IrisService mService;
+     private final SensorPropertiesInternal mSensorProperties;
+ 
+-    public IrisAuthenticator(IIrisService irisService, SensorPropertiesInternal properties) {
+-        mIrisService = irisService;
++    // The prepared or running authentication, guarded by this.
++    private Session mSession;
++
++    IrisAuthenticator(IrisService service, SensorPropertiesInternal properties) {
++        mService = service;
+         mSensorProperties = properties;
+     }
+ 
++    /** One authentication of BiometricPrompt, also what the running operation reports to. */
++    private final class Session extends IIrisServiceReceiver.Stub {
++        private final IBinder mToken;
++        private final int mUserId;
++        private final int mCookie;
++        private final long mRequestId;
++        private final IBiometricSensorReceiver mReceiver;
++
++        Session(IBinder token, int userId, int cookie, long requestId,
++                IBiometricSensorReceiver receiver) {
++            mToken = token;
++            mUserId = userId;
++            mCookie = cookie;
++            mRequestId = requestId;
++            mReceiver = receiver;
++        }
++
++        @Override
++        public void onEnrollResult(Iris iris, int remaining) {
++        }
++
++        @Override
++        public void onPreview(byte[] image, int width, int height) {
++        }
++
++        @Override
++        public void onRemoved(Iris iris, int remaining) {
++        }
++
++        @Override
++        public void onAcquired(int acquiredInfo, int vendorCode) {
++            if (!isCurrent(this)) {
++                return;
++            }
++            try {
++                mReceiver.onAcquired(mSensorProperties.sensorId, acquiredInfo, vendorCode);
++            } catch (RemoteException e) {
++                Slog.w(TAG, "The prompt is gone", e);
++            }
++        }
++
++        @Override
++        public void onAuthenticated(Iris iris) {
++            if (!isCurrent(this)) {
++                return;
++            }
++            try {
++                // A weak sensor: there is no auth token to hand out.
++                mReceiver.onAuthenticationSucceeded(mSensorProperties.sensorId, new byte[0]);
++            } catch (RemoteException e) {
++                Slog.w(TAG, "The prompt is gone", e);
++            }
++        }
++
++        @Override
++        public void onAuthenticationFailed() {
++            if (!isCurrent(this)) {
++                return;
++            }
++            try {
++                mReceiver.onAuthenticationFailed(mSensorProperties.sensorId);
++            } catch (RemoteException e) {
++                Slog.w(TAG, "The prompt is gone", e);
++            }
++        }
++
++        @Override
++        public void onError(int error, int vendorCode) {
++            if (!isCurrent(this)) {
++                return;
++            }
++            // IRIS_ERROR_* and BiometricConstants.BIOMETRIC_ERROR_* share their values.
++            final boolean lockout = error == IrisManager.IRIS_ERROR_LOCKOUT
++                    || error == IrisManager.IRIS_ERROR_LOCKOUT_PERMANENT;
++            send(lockout ? error : BiometricConstants.BIOMETRIC_ERROR_TIMEOUT);
++        }
++
++        private void send(int error) {
++            try {
++                mReceiver.onError(mSensorProperties.sensorId, mCookie, error, 0 /* vendorCode */);
++            } catch (RemoteException e) {
++                Slog.w(TAG, "The prompt is gone", e);
++            }
++        }
++    }
++
++    private synchronized boolean isCurrent(Session session) {
++        return mSession == session;
++    }
++
++    @Nullable
++    private synchronized Session session() {
++        return mSession;
++    }
++
+     @Override
+     public ITestSession createTestSession(@NonNull ITestSessionCallback callback,
+             @NonNull String opPackageName) throws RemoteException {
+@@ -60,35 +171,56 @@ public final class IrisAuthenticator extends IBiometricAuthenticator.Stub {
+ 
+     @Override
+     public void prepareForAuthentication(boolean requireConfirmation, IBinder token,
+-            long sessionId, int userId, IBiometricSensorReceiver sensorReceiver,
++            long operationId, int userId, IBiometricSensorReceiver sensorReceiver,
+             String opPackageName, long requestId, int cookie, boolean allowBackgroundAuthentication,
+             boolean isForLegacyFingerprintManager, boolean isMandatoryBiometrics)
+             throws RemoteException {
++        synchronized (this) {
++            mSession = new Session(token, userId, cookie, requestId, sensorReceiver);
++        }
++        mService.readyForAuthentication(requestId, cookie);
+     }
+ 
+     @Override
+     public void startPreparedClient(int cookie) throws RemoteException {
++        final Session session = session();
++        if (session == null || session.mCookie != cookie) {
++            Slog.w(TAG, "Nothing prepared for cookie " + cookie);
++            return;
++        }
++        mService.authenticateForPrompt(session.mToken, session.mUserId, session);
+     }
+ 
+     @Override
+     public void cancelAuthenticationFromService(IBinder token, String opPackageName, long requestId)
+             throws RemoteException {
++        final Session session;
++        synchronized (this) {
++            session = mSession;
++            if (session == null || session.mRequestId != requestId) {
++                return;
++            }
++            mSession = null;
++        }
++        mService.cancelForPrompt(session.mToken);
++        // The prompt waits for this answer, also when the operation has ended already.
++        session.send(BiometricConstants.BIOMETRIC_ERROR_CANCELED);
+     }
+ 
+     @Override
+     public boolean isHardwareDetected(String opPackageName) throws RemoteException {
+-        return false;
++        return mService.isHalPresent();
+     }
+ 
+     @Override
+     public boolean hasEnrolledTemplates(int userId, String opPackageName) throws RemoteException {
+-        return false;
++        return mService.hasEnrolledIrises(userId);
+     }
+ 
+     @Override
+     public @LockoutTracker.LockoutMode int getLockoutModeForUser(int userId)
+             throws RemoteException {
+-        return LockoutTracker.LOCKOUT_NONE;
++        return mService.lockoutMode(userId);
+     }
+ 
+     @Override
+@@ -103,5 +235,7 @@ public final class IrisAuthenticator extends IBiometricAuthenticator.Stub {
+     @Override
+     public void resetLockout(IBinder token, String opPackageName, int userId,
+             byte[] hardwareAuthToken) throws RemoteException {
++        // Asked for after a strong authentication of the user.
++        mService.resetLockout(userId);
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/services/core/java/com/android/server/biometrics/sensors/iris/IrisService.java b/services/core/java/com/android/server/biometrics/sensors/iris/IrisService.java
+index 6c32cb7cbe77..912d9f19320c 100644
+--- a/services/core/java/com/android/server/biometrics/sensors/iris/IrisService.java
++++ b/services/core/java/com/android/server/biometrics/sensors/iris/IrisService.java
+@@ -46,6 +46,7 @@ import vendor.lineage.biometrics.iris.IIrisCallback;
+ import com.android.server.ServiceThread;
+ import com.android.server.SystemService;
+ import com.android.server.biometrics.Utils;
++import com.android.server.biometrics.sensors.LockoutTracker;
+ 
+ import java.util.ArrayList;
+ import java.util.List;
+@@ -119,7 +120,7 @@ public class IrisService extends SystemService {
+                     final @BiometricManager.Authenticators.Types int strength =
+                             Utils.propertyStrengthToAuthenticatorStrength(
+                                     hidlSensor.sensorStrength);
+-                    final IrisAuthenticator authenticator = new IrisAuthenticator(mServiceWrapper,
++                    final IrisAuthenticator authenticator = new IrisAuthenticator(IrisService.this,
+                             hidlSensor);
+                     try {
+                         biometricService.registerAuthenticator(sensorId, TYPE_IRIS, strength,
+@@ -149,19 +150,7 @@ public class IrisService extends SystemService {
+         @Override // Binder call
+         public List<Iris> getEnrolledIrises(int userId, String opPackageName) {
+             super.getEnrolledIrises_enforcePermission();
+-            final List<Iris> irises = new ArrayList<>();
+-            final IIris hal = getHal();
+-            if (hal == null) {
+-                return irises;
+-            }
+-            try {
+-                for (int id : hal.enumerate(userId)) {
+-                    irises.add(new Iris("Iris " + id, id, 0 /* deviceId */));
+-                }
+-            } catch (RemoteException | RuntimeException e) {
+-                Slog.e(TAG, "Remote exception while enumerating irises", e);
+-            }
+-            return irises;
++            return enrolledIrises(userId);
+         }
+ 
+         @android.annotation.EnforcePermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
+@@ -225,14 +214,7 @@ public class IrisService extends SystemService {
+                 sendError(receiver, IrisManager.IRIS_ERROR_HW_NOT_PRESENT);
+                 return;
+             }
+-            final int lockout = lockoutError(userId);
+-            if (lockout != 0) {
+-                sendError(receiver, lockout);
+-                return;
+-            }
+-            start(new Operation(token, userId, receiver),
+-                    IrisManager.IRIS_ERROR_HW_UNAVAILABLE,
+-                    (hal, operation) -> hal.authenticate(0 /* operationId */, userId, operation));
++            startAuthentication(token, userId, receiver);
+         }
+ 
+         @android.annotation.EnforcePermission(android.Manifest.permission.USE_BIOMETRIC_INTERNAL)
+@@ -254,6 +236,76 @@ public class IrisService extends SystemService {
+         }
+     }
+ 
++    private List<Iris> enrolledIrises(int userId) {
++        final List<Iris> irises = new ArrayList<>();
++        final IIris hal = getHal();
++        if (hal == null) {
++            return irises;
++        }
++        try {
++            for (int id : hal.enumerate(userId)) {
++                irises.add(new Iris("Iris " + id, id, 0 /* deviceId */));
++            }
++        } catch (RemoteException | RuntimeException e) {
++            Slog.e(TAG, "Remote exception while enumerating irises", e);
++        }
++        return irises;
++    }
++
++    private void startAuthentication(IBinder token, int userId, IIrisServiceReceiver receiver) {
++        final int lockout = lockoutError(userId);
++        if (lockout != 0) {
++            sendError(receiver, lockout);
++            return;
++        }
++        start(new Operation(token, userId, receiver),
++                IrisManager.IRIS_ERROR_HW_UNAVAILABLE,
++                (hal, operation) -> hal.authenticate(0 /* operationId */, userId, operation));
++    }
++
++    // What BiometricPrompt needs of the service, through IrisAuthenticator.
++
++    boolean isHalPresent() {
++        return getHal() != null;
++    }
++
++    boolean hasEnrolledIrises(int userId) {
++        return !enrolledIrises(userId).isEmpty();
++    }
++
++    @LockoutTracker.LockoutMode int lockoutMode(int userId) {
++        switch (lockoutError(userId)) {
++            case IrisManager.IRIS_ERROR_LOCKOUT:
++                return LockoutTracker.LOCKOUT_TIMED;
++            case IrisManager.IRIS_ERROR_LOCKOUT_PERMANENT:
++                return LockoutTracker.LOCKOUT_PERMANENT;
++            default:
++                return LockoutTracker.LOCKOUT_NONE;
++        }
++    }
++
++    /** Tells the BiometricService that a prepared authentication can be started. */
++    void readyForAuthentication(long requestId, int cookie) {
++        // Not from within the call which prepares it.
++        mHalHandler.post(() -> {
++            try {
++                IBiometricService.Stub.asInterface(
++                        ServiceManager.getService(Context.BIOMETRIC_SERVICE))
++                        .onReadyForAuthentication(requestId, cookie);
++            } catch (RemoteException e) {
++                Slog.e(TAG, "Remote exception while acknowledging a cookie", e);
++            }
++        });
++    }
++
++    void authenticateForPrompt(IBinder token, int userId, IIrisServiceReceiver receiver) {
++        startAuthentication(token, userId, receiver);
++    }
++
++    void cancelForPrompt(IBinder token) {
++        mHalHandler.post(() -> cancel(token, true /* forget */));
++    }
++
+     private interface HalRequest {
+         void send(IIris hal, Operation operation) throws RemoteException;
+     }
+@@ -521,7 +573,7 @@ public class IrisService extends SystemService {
+         }
+     }
+ 
+-    private void resetLockout(int userId) {
++    void resetLockout(int userId) {
+         synchronized (mLock) {
+             mFailedAttempts.delete(userId);
+             mLockoutEnd.delete(userId);
