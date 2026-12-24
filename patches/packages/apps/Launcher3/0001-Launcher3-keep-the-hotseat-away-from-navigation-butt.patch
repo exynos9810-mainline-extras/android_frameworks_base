@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+Date: Thu, 24 Dec 2026 23:52:01 +0000
+Subject: [PATCH 1/2] Launcher3: keep the hotseat away from navigation buttons
+
+Without a search bar the bottom space of the hotseat is exactly the
+height of the navigation bar, so the icons touch the buttons. Keep 16dp
+between them. Gesture navigation stays as it is.
+
+Assisted-by: Claude Opus 5.6
+Change-Id: I0ab0ec128ec7be871a18540f802a109b68f6d252
+Signed-off-by: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+---
+ res/values/dimens.xml                         |  2 ++
+ .../HotseatProfileInitialValues.kt            | 20 +++++++++++++++++--
+ 2 files changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/res/values/dimens.xml b/res/values/dimens.xml
+index 3080030..fe4f3e4 100644
+--- a/res/values/dimens.xml
++++ b/res/values/dimens.xml
+@@ -42,6 +42,8 @@
+ 
+     <!-- Scalable Grid -->
+     <dimen name="min_qsb_margin">8dp</dimen>
++    <!-- Between the hotseat icons and a navigation bar with buttons, if there is no QSB -->
++    <dimen name="min_hotseat_nav_buttons_margin">16dp</dimen>
+ 
+     <!-- Workspace page indicator -->
+     <dimen name="workspace_page_indicator_height">24dp</dimen>
+diff --git a/src/com/android/launcher3/deviceprofile/HotseatProfileInitialValues.kt b/src/com/android/launcher3/deviceprofile/HotseatProfileInitialValues.kt
+index 35845b8..4458631 100644
+--- a/src/com/android/launcher3/deviceprofile/HotseatProfileInitialValues.kt
++++ b/src/com/android/launcher3/deviceprofile/HotseatProfileInitialValues.kt
+@@ -174,7 +174,7 @@ data class HotseatProfileInitialValues(
+ 
+             var hotseatQsbSpace: Int = if (qsbHeight > 0) responsiveHotseatSpec.hotseatQsbSpace else 0
+             val hotseatBarBottomSpace: Int = responsiveHotseatSpec.edgePadding
+-            var minQsbMargin = if (qsbHeight > 0) res.getDimensionPixelSize(R.dimen.min_qsb_margin) else 0
++            var minQsbMargin = getMinNavBarMargin(res, qsbHeight, deviceProperties)
+ 
+             var barBottomSpacePx = 0
+             // Have a little space between the inset and the QSB
+@@ -235,6 +235,22 @@ data class HotseatProfileInitialValues(
+             )
+         }
+ 
++        /**
++         * The least space between the navigation bar and what is above it: the QSB, or the icons if
++         * there is none. The bottom space of the grid is enough for the gesture handle, but not for
++         * a bar with buttons.
++         */
++        private fun getMinNavBarMargin(
++            res: Resources,
++            qsbHeight: Int,
++            deviceProperties: DeviceProperties,
++        ): Int =
++            when {
++                qsbHeight > 0 -> res.getDimensionPixelSize(R.dimen.min_qsb_margin)
++                deviceProperties.deviceConfiguration.isGestureMode -> 0
++                else -> res.getDimensionPixelSize(R.dimen.min_hotseat_nav_buttons_margin)
++            }
++
+         fun createNonResponsiveHotseatProfileInitialValues(
+             deviceProperties: DeviceProperties,
+             res: Resources,
+@@ -296,7 +312,7 @@ data class HotseatProfileInitialValues(
+             var hotseatQsbSpace = if (qsbHeight > 0) pxFromDp(inv.hotseatQsbSpace[typeIndex], metrics) else 0
+             var hotseatBarBottomSpace = pxFromDp(inv.hotseatBarBottomSpace[typeIndex], metrics)
+ 
+-            var minQsbMargin = if (qsbHeight > 0) res.getDimensionPixelSize(R.dimen.min_qsb_margin) else 0
++            var minQsbMargin = getMinNavBarMargin(res, qsbHeight, deviceProperties)
+ 
+             var barBottomSpacePx = 0
+             // Have a little space between the inset and the QSB

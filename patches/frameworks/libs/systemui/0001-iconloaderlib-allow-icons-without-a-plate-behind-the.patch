@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+Date: Thu, 24 Dec 2026 23:52:01 +0000
+Subject: [PATCH] iconloaderlib: allow icons without a plate behind them
+
+Icons that are not adaptive are put on a white plate in the shape of the
+others. Add config_wrapNonAdaptiveIcons, on by default, to let them keep
+their own shape.
+
+Assisted-by: Claude Opus 5.6
+Change-Id: Ib477f073c2af0f701aa9151fd7e9aa8c375290ca
+Signed-off-by: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+---
+ iconloaderlib/res/values/config.xml                 |  3 +++
+ .../com/android/launcher3/icons/BaseIconFactory.kt  | 13 +++++++++++--
+ 2 files changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/iconloaderlib/res/values/config.xml b/iconloaderlib/res/values/config.xml
+index 893f955..0a4fbf9 100644
+--- a/iconloaderlib/res/values/config.xml
++++ b/iconloaderlib/res/values/config.xml
+@@ -24,6 +24,9 @@
+     <bool name="simple_cache_enable_im_memory">false</bool>
+     <string name="cache_db_name" translatable="false">app_icons.db</string>
+ 
++    <!-- Whether to put icons that are not adaptive on a plate in the shape of the other icons -->
++    <bool name="config_wrapNonAdaptiveIcons">true</bool>
++
+     <string name="calendar_component_name" translatable="false"></string>
+     <string name="clock_component_name" translatable="false"></string>
+ 
+diff --git a/iconloaderlib/src/com/android/launcher3/icons/BaseIconFactory.kt b/iconloaderlib/src/com/android/launcher3/icons/BaseIconFactory.kt
+index 1692e49..a251689 100644
+--- a/iconloaderlib/src/com/android/launcher3/icons/BaseIconFactory.kt
++++ b/iconloaderlib/src/com/android/launcher3/icons/BaseIconFactory.kt
+@@ -63,6 +63,10 @@ constructor(
+ 
+     private val cachedUserInfo = SparseArray<UserIconInfo>()
+ 
++    private val wrapNonAdaptiveIcons: Boolean by lazy {
++        context.resources.getBoolean(R.bool.config_wrapNonAdaptiveIcons)
++    }
++
+     private val shadowGenerator: ShadowGenerator by lazy { ShadowGenerator(iconBitmapSize) }
+ 
+     /** Default IconShape for when custom shape is not needed */
+@@ -176,9 +180,14 @@ constructor(
+                     InsetDrawable(icon, inset, inset, inset, inset),
+                 )
+         }
+-        if (options.wrapNonAdaptiveIcon) tempIcon = wrapToAdaptiveIcon(tempIcon, options)
++        // An icon that keeps its own shape cannot fill another one.
++        val keepShape =
++            options.wrapNonAdaptiveIcon && !wrapNonAdaptiveIcons && tempIcon !is AdaptiveIconDrawable
++        if (options.wrapNonAdaptiveIcon && !keepShape) {
++            tempIcon = wrapToAdaptiveIcon(tempIcon, options)
++        }
+ 
+-        val drawFullBleed = options.drawFullBleed ?: drawFullBleedIcons
++        val drawFullBleed = !keepShape && (options.drawFullBleed ?: drawFullBleedIcons)
+         val bitmap = drawableToBitmap(tempIcon, drawFullBleed, options)
+         icon.bounds = oldBounds
+ 

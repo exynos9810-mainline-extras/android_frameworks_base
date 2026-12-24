@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+Date: Thu, 24 Dec 2026 23:52:01 +0000
+Subject: [PATCH 2/2] Launcher3: allow turning off the shadows on the wallpaper
+
+Add config_drawSysUiScrim for the shadows behind the status bar and the
+navigation bar. It is on by default.
+
+Assisted-by: Claude Opus 5.6
+Change-Id: Ia73e4d53ae9b3f00762627e330bbb64469286bd3
+Signed-off-by: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+---
+ res/values/config.xml                              | 3 +++
+ src/com/android/launcher3/graphics/SysUiScrim.java | 3 ++-
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/res/values/config.xml b/res/values/config.xml
+index dfc2de6..7036035 100644
+--- a/res/values/config.xml
++++ b/res/values/config.xml
+@@ -71,6 +71,9 @@
+     <dimen name="hotseat_bar_bottom_space_default">36</dimen>
+     <dimen name="hotseat_qsb_space_default">24</dimen>
+ 
++    <!-- Whether to darken the wallpaper behind the status bar and the navigation buttons. -->
++    <bool name="config_drawSysUiScrim">true</bool>
++
+     <!-- Whether to enable background preloading of task thumbnails. -->
+     <bool name="config_enableTaskSnapshotPreloading">true</bool>
+ 
+diff --git a/src/com/android/launcher3/graphics/SysUiScrim.java b/src/com/android/launcher3/graphics/SysUiScrim.java
+index 09f84fc..d360f6c 100644
+--- a/src/com/android/launcher3/graphics/SysUiScrim.java
++++ b/src/com/android/launcher3/graphics/SysUiScrim.java
+@@ -100,7 +100,8 @@ public class SysUiScrim implements View.OnAttachStateChangeListener {
+ 
+         mTopMaskHeight = ResourceUtils.pxFromDp(TOP_MASK_HEIGHT_DP, dm);
+         mBottomMaskHeight = ResourceUtils.pxFromDp(BOTTOM_MASK_HEIGHT_DP, dm);
+-        mHideSysUiScrim = Themes.getAttrBoolean(view.getContext(), R.attr.isWorkspaceDarkText);
++        mHideSysUiScrim = Themes.getAttrBoolean(view.getContext(), R.attr.isWorkspaceDarkText)
++                || !view.getResources().getBoolean(R.bool.config_drawSysUiScrim);
+ 
+         mTopMaskBitmap = mHideSysUiScrim ? null : createDitheredAlphaMask(mTopMaskHeight,
+                 new int[]{0x3DFFFFFF, 0x0AFFFFFF, 0x00FFFFFF},

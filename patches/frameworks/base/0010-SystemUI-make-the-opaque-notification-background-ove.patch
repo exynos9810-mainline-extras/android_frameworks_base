@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+Date: Thu, 24 Dec 2026 23:52:01 +0000
+Subject: [PATCH 10/10] SystemUI: make the opaque notification background
+ overridable
+
+Give the color its own name, so that an overlay can change the cards
+without changing every surface that uses the same palette entry. The
+default is still the same color.
+
+Assisted-by: Claude Opus 5.6
+Change-Id: Id4735a9a908e0a1ea75848bc5e323a540fb7fb02
+Signed-off-by: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+---
+ packages/SystemUI/res/values/colors.xml                        | 3 +++
+ .../notification/row/ActivatableNotificationView.java          | 3 +--
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/packages/SystemUI/res/values/colors.xml b/packages/SystemUI/res/values/colors.xml
+index 49e2bebedcdc..a9eedd937225 100644
+--- a/packages/SystemUI/res/values/colors.xml
++++ b/packages/SystemUI/res/values/colors.xml
+@@ -80,6 +80,9 @@
+     <!-- Color of background circle of user avatars in quick settings -->
+     <color name="qs_user_switcher_avatar_background">#DADCE0</color>
+ 
++    <!-- The background of a notification where there is no blur behind it -->
++    <color name="notification_opaque_background">@androidprv:color/materialColorSurfaceContainer</color>
++
+     <!-- The color of the legacy notification background -->
+     <color name="notification_legacy_background_color">#ff1a1a1a</color>
+ 
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java b/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java
+index 513611c04871..441d2288bbac 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java
+@@ -155,8 +155,7 @@ public abstract class ActivatableNotificationView extends ExpandableOutlineView
+     protected void updateColors() {
+         if (notificationRowTransparency()) {
+             mNormalColor = SurfaceEffectColors.surfaceEffect1(getContext());
+-            mOpaqueColor = mContext.getColor(
+-                    com.android.internal.R.color.materialColorSurfaceContainer);
++            mOpaqueColor = mContext.getColor(R.color.notification_opaque_background);
+         } else {
+             mNormalColor = mContext.getColor(
+                     com.android.internal.R.color.materialColorSurfaceContainerHigh);
