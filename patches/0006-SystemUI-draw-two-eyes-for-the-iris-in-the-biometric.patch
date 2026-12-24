@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
 Date: Thu, 24 Dec 2026 18:15:16 +0000
-Subject: [PATCH 6/7] SystemUI: draw two eyes for the iris in the biometric
+Subject: [PATCH 6/8] SystemUI: draw two eyes for the iris in the biometric
  prompt
 
 The scanner reads both irises, so show both: an eye in a lens each, with

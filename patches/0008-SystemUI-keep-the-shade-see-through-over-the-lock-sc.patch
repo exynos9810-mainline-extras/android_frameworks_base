@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+Date: Thu, 24 Dec 2026 23:03:24 +0000
+Subject: [PATCH 8/8] SystemUI: keep the shade see-through over the lock screen
+ as well
+
+Without blur, opening quick settings over the keyguard still put solid
+black behind the panel, as the limit was only applied to the unlocked and
+the locked shade. Apply it in step with the expansion on the keyguard, so
+that the wallpaper stays visible there too.
+
+Assisted-by: Claude Opus 5.6
+Change-Id: I084cfe46a8e0bf102e0331d26317ad18920d16ce
+Signed-off-by: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+---
+ .../systemui/statusbar/phone/ScrimController.java  | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java
+index 71345e725fe3..084cfe46a8e0 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/ScrimController.java
+@@ -1229,14 +1229,20 @@ public class ScrimController implements ViewTreeObserver.OnPreDrawListener, Dump
+ 
+     /**
+      * The scrim drawables ignore the alpha of their tint, so a see-through shade without blur has
+-     * to be limited here. Only the shade itself: keyguard, bouncer and AOD keep their alphas.
++     * to be limited here. Only the shade itself, also while it opens over the keyguard: keyguard,
++     * bouncer and AOD keep their alphas.
+      */
+     private void limitShadeAlphaWithoutBlur() {
+-        if ((mState != ScrimState.UNLOCKED && mState != ScrimState.SHADE_LOCKED)
+-                || isBlurCurrentlySupported()) {
++        float shadeFraction = 0f;
++        if (mState == ScrimState.UNLOCKED || mState == ScrimState.SHADE_LOCKED) {
++            shadeFraction = 1f;
++        } else if (mState == ScrimState.KEYGUARD) {
++            shadeFraction = Math.max(mQsExpansion, mTransitionToFullShadeProgress);
++        }
++        if (shadeFraction <= 0f || isBlurCurrentlySupported()) {
+             return;
+         }
+-        float max = ShadeColors.noBlurShadeAlpha(mContext);
++        float max = MathUtils.lerp(1f, ShadeColors.noBlurShadeAlpha(mContext), shadeFraction);
+         mBehindAlpha = Math.min(mBehindAlpha, max);
+         mNotificationsAlpha = Math.min(mNotificationsAlpha, max);
+     }
