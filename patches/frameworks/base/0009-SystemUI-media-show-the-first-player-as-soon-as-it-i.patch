@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
 Date: Thu, 24 Dec 2026 23:52:00 +0000
-Subject: [PATCH 09/10] SystemUI: media: show the first player as soon as it is
+Subject: [PATCH 09/11] SystemUI: media: show the first player as soon as it is
  there
 
 A player that is not active waits for the next time the shade closes, so

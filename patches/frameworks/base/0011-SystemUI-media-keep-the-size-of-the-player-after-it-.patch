@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+Date: Fri, 25 Dec 2026 01:50:06 +0000
+Subject: [PATCH 11/11] SystemUI: media: keep the size of the player after it
+ moves
+
+TransitionLayout measures itself for places it is not in, and restores
+its bounds before the next frame. If it is detached before that frame,
+the listener is removed but updateScheduled stays set. So the update is
+lost, and no other one is ever scheduled. The player keeps the bounds of
+the last measurement and is cut off when that was for a smaller place.
+
+Schedule the pending update again when the view is attached.
+
+Usually nobody notices, as the player is as high in the row of quick
+settings as in the open panel. It is not with the player of
+ClassicSystemUI.
+
+Assisted-by: Claude Opus 5.6
+Change-Id: I990ba23219b5098656b157db07d295215e768430
+Signed-off-by: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+---
+ .../systemui/util/animation/TransitionLayout.kt        | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/packages/SystemUI/src/com/android/systemui/util/animation/TransitionLayout.kt b/packages/SystemUI/src/com/android/systemui/util/animation/TransitionLayout.kt
+index 7866d7673937..e054d110a04e 100644
+--- a/packages/SystemUI/src/com/android/systemui/util/animation/TransitionLayout.kt
++++ b/packages/SystemUI/src/com/android/systemui/util/animation/TransitionLayout.kt
+@@ -112,6 +112,16 @@ class TransitionLayout @JvmOverloads constructor(
+         }
+     }
+ 
++    override fun onAttachedToWindow() {
++        super.onAttachedToWindow()
++        // An update that was still pending when we were detached would otherwise never run, and
++        // neither would any after it. We'd keep the bounds of the last measurement.
++        if (updateScheduled && !isPreDrawApplicatorRegistered) {
++            viewTreeObserver.addOnPreDrawListener(preDrawApplicator)
++            isPreDrawApplicatorRegistered = true
++        }
++    }
++
+     override fun onDetachedFromWindow() {
+         super.onDetachedFromWindow()
+         if (isPreDrawApplicatorRegistered) {

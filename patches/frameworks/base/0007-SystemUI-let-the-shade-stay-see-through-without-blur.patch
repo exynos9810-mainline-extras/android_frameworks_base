@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
 Date: Thu, 24 Dec 2026 19:07:01 +0000
-Subject: [PATCH 07/10] SystemUI: let the shade stay see-through without blur
+Subject: [PATCH 07/11] SystemUI: let the shade stay see-through without blur
 
 With blur turned off the notification shade becomes solid. Add
 config_noBlurShadeAlphaPercent so that a device that turns blur off for

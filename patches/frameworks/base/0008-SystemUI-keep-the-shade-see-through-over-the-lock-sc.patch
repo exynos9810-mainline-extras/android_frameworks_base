@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
 Date: Thu, 24 Dec 2026 23:03:24 +0000
-Subject: [PATCH 08/10] SystemUI: keep the shade see-through over the lock
+Subject: [PATCH 08/11] SystemUI: keep the shade see-through over the lock
  screen as well
 
 Without blur, opening quick settings over the keyguard still put solid

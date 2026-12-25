@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
 Date: Thu, 24 Dec 2026 23:52:01 +0000
-Subject: [PATCH 10/10] SystemUI: make the opaque notification background
+Subject: [PATCH 10/11] SystemUI: make the opaque notification background
  overridable
 
 Give the color its own name, so that an overlay can change the cards
