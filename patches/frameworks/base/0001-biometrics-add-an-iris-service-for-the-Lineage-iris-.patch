@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
 Date: Tue, 22 Dec 2026 19:29:33 +0000
-Subject: [PATCH 01/11] biometrics: add an iris service for the Lineage iris
+Subject: [PATCH 01/12] biometrics: add an iris service for the Lineage iris
  HAL
 
 IrisManager and IrisService enroll, authenticate, enumerate and remove

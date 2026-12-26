@@ -5,7 +5,7 @@ patches, so that the source comes from LineageOS and stays up to date.
 
 | Project | Changes |
 | --- | --- |
-| `frameworks/base` | Iris unlock and iris in system prompts, see-through shade without blur, media player fix |
+| `frameworks/base` | Iris unlock and iris in system prompts, see-through shade without blur, media player fix, USB accessory mode without a kernel driver |
 | `frameworks/libs/systemui` | An option for app icons without a plate behind them |
 | `packages/apps/Launcher3` | Space between the hotseat and navigation buttons, an option for the wallpaper shadows |
 | `packages/overlays/Lineage` | Roboto instead of Google Sans Flex |

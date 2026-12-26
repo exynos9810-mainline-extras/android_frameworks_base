@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+Date: Sat, 26 Dec 2026 06:37:29 +0000
+Subject: [PATCH 12/12] UsbDeviceManager: use userspace AOA when the kernel has
+ no driver
+
+The userspace accessory implementation is behind an aconfig flag that is
+off in this release. Without /dev/usb_accessory there is nothing else to
+use, so do not wait for the flag when the driver is missing.
+
+Assisted-by: Claude Opus 5.6
+Change-Id: Ifbab9a152006857d0d7e28b07f82518120c6aaa2
+Signed-off-by: Sourajit Karmakar <sourajit.karmakar@gmail.com>
+---
+ .../usb/java/com/android/server/usb/UsbDeviceManager.java    | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/services/usb/java/com/android/server/usb/UsbDeviceManager.java b/services/usb/java/com/android/server/usb/UsbDeviceManager.java
+index dad657b08fc9..51be8f17b6bb 100644
+--- a/services/usb/java/com/android/server/usb/UsbDeviceManager.java
++++ b/services/usb/java/com/android/server/usb/UsbDeviceManager.java
+@@ -256,6 +256,7 @@ public class UsbDeviceManager implements ActivityTaskManagerInternal.ScreenObser
+     private String mUdcName = "";
+ 
+     private static final String DEVICE_UAOA_ENABLED_PROPERTY = "ro.usb.userspace.aoa.enabled";
++    private static final String ACCESSORY_DRIVER_PATH = "/dev/usb_accessory";
+     private static final String KERNEL_AOA_ENABLED_PATH =
+             "/sys/module/libcomposite/parameters/android_kernel_aoa_enabled";
+     private boolean mEnableAoaUserspaceImplementation = false;
+@@ -431,7 +432,9 @@ public class UsbDeviceManager implements ActivityTaskManagerInternal.ScreenObser
+         Slog.i(TAG, "Device enabled userspace AOA: " + deviceEnabledUserspaceAoa);
+ 
+         boolean featureEnabledUserspaceAoa =
+-                android.hardware.usb.flags.Flags.enableAoaUserspaceImplementation();
++                android.hardware.usb.flags.Flags.enableAoaUserspaceImplementation()
++                // Newer kernels have no accessory driver to fall back to.
++                || !new File(ACCESSORY_DRIVER_PATH).exists();
+         boolean checkAccessoryFfsDirectories = false;
+ 
+         mEnableAoaUserspaceImplementation =
